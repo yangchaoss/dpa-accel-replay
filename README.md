@@ -23,3 +23,11 @@ Install both wheels into the same site, add the patched host to PYTHONPATH and s
 python3 replay.py
 PYTHONPATH=/opt/dpa-training/bin:/opt/dpa-training/fp64_binary:$PYTHONPATH python3 fp64_image.py
 ```
+
+## Final lifecycle and periodic regression
+
+The final branch additionally checks static input bytes before work. An unexpectedly large captured graph aborts. A failed post-capture check cannot trigger a second lower. Pending tickets are reclaimed when the owner disappears. The S5000 lifecycle test observed one preflight fallback, zero post-capture retries and zero remaining reserved bytes.
+
+The larger test includes native dense periodic neighbor construction at **every** call, 8 × 128 atoms, FP32 DPA4C, two elements, force plus total and atomic virial. It uses 16 synthetic geometries, four overlapping batches, two ABBA rounds, 16 calls per arm and synchronized median arm latency. Native 47.42 ms vs replay 13.11 ms gives **3.62×**. The graph captured once in 3.13 s and replayed 72 times including correctness checks. The measured saving offsets that capture cost after roughly 92 comparable calls. The same final build gave 5.55× for the descriptor and 13.09× for the 48-node prebuilt energy lower. See [final timings and all errors](results/final.json).
+
+Run tests/lifecycle.py with the runtime and replay wheels. The tests/periodic.py comparison needs the image's geometry helpers and FP64 operator on PYTHONPATH. It measures evaluations on device-resident inputs. Host conversion, stochastic training, the input pipeline and optimizer updates fall outside this measurement.
