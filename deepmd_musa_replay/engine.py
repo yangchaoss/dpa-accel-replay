@@ -4,6 +4,8 @@
 from collections import Counter, OrderedDict
 from dataclasses import dataclass
 from time import perf_counter
+from math import prod
+import weakref
 
 import torch
 
@@ -41,6 +43,15 @@ def _shape(i, x, cap):
     return tuple(x.shape)
 
 
+def _release_tickets(device, pool, tickets):
+    """Do not retain a lower, the model or any graph in the finalizer."""
+    if tickets:
+        torch.musa.synchronize(device)
+        for ticket in tuple(tickets):
+            pool.release(ticket)
+            tickets.remove(ticket)
+
+
 class ShapeBucketGraphEngine:
     """One owner, one device, one execution stream per captured graph."""
 
@@ -73,6 +84,11 @@ class ShapeBucketGraphEngine:
         self.cache = OrderedDict()
         self.count = Counter()
         self.capture_seconds = 0.0
+        self._tickets = set()
+        self._finalizer = weakref.finalize(
+            self, _release_tickets, self.device, self.pool, self._tickets
+        )
+        self._finalizer.atexit = False
 
     def _evict(self):
         _, slot = self.cache.popitem(last=False)
@@ -80,6 +96,7 @@ class ShapeBucketGraphEngine:
         ticket = slot.ticket
         del slot
         self.pool.release(ticket)
+        self._tickets.remove(ticket)
         self.count["evicted"] += 1
 
     def clear(self):
@@ -117,6 +134,9 @@ class ShapeBucketGraphEngine:
         key = id(fn), int(stream.musa_stream), spec
         slot = self.cache.get(key)
         if slot is None:
+            if sum(prod(shape) * dt.itemsize for shape, dt in spec) > self.estimate:
+                self.count["input_capacity"] += 1
+                return None
             ticket = object()
             while len(self.cache) >= self.limit:
                 self._evict()
@@ -125,6 +145,7 @@ class ShapeBucketGraphEngine:
                     self.count["pressure"] += 1
                     return None
                 self._evict()
+            self._tickets.add(ticket)
             start = perf_counter()
             try:
                 torch.musa.synchronize(self.device)
@@ -153,15 +174,16 @@ class ShapeBucketGraphEngine:
                     raise TypeError("Expected a tensor dictionary")
                 if torch.musa.memory_allocated(self.device) - before > self.estimate:
                     del outputs, graph, static
-                    self.pool.release(ticket)
                     self.count["oversize"] += 1
-                    return None
+                    raise RuntimeError("Captured graph exceeds its reservation")
                 slot = Slot(fn, graph, static, outputs, ticket)
                 self.cache[key] = slot
                 self.capture_seconds += perf_counter() - start
                 self.count["captures"] += 1
             except BaseException:
+                self.cache.pop(key, None)
                 self.pool.release(ticket)
+                self._tickets.remove(ticket)
                 raise
         else:
             self.cache.move_to_end(key)
