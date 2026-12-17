@@ -1,0 +1,21 @@
+--- a/deepmd/pt_expt/train/validation.py
++++ b/deepmd/pt_expt/train/validation.py
+@@ -578,6 +578,18 @@
+             aparam_batch: np.ndarray | None,
+             spin_batch: np.ndarray | None,
+         ) -> dict[str, np.ndarray]:
++            frames = getattr(self, "_validation_frames", None)
++            if (
++                frames is not None
++                and fparam_batch is None
++                and aparam_batch is None
++                and spin_batch is None
++            ):
++                cached = frames.predict(
++                    self.model, coord_batch, atom_types_batch, box_batch, include_virial
++                )
++                if cached is not None:
++                    return cached
+             coord_input = torch.tensor(
+                 coord_batch.reshape(-1, natoms, 3).astype(
+                     NP_PRECISION_DICT[
