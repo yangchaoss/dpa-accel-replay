@@ -1,0 +1,20 @@
+--- a/deepmd/pt_expt/infer/deep_eval.py
++++ b/deepmd/pt_expt/infer/deep_eval.py
+@@ -892,6 +892,7 @@
+                     )
+
+                 self.exported_module = _eager_runner_graph
++                self._checkpoint_graph = _eager_runner_graph
+         else:
+             if self._is_spin:
+
+@@ -2153,7 +2154,8 @@
+         if self._is_pt2:
+             model_ret = self._pt2_runner(*model_inputs)
+         else:
+-            model_ret = self.exported_module(*model_inputs)
++            runner = getattr(self, "_graph_context", self.exported_module)
++            model_ret = runner(*model_inputs)
+
+         results = []
+         for odef in request_defs:
