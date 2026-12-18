@@ -55,6 +55,16 @@ def fused_step(parameters):
     fused_hybridmuon_step_(parameters, device_updates, learning_rate=3.0e-4)
 
 
+def eager_reference_four_step(parameters):
+    for _ in range(4):
+        eager_reference_step(parameters)
+
+
+def fused_four_step(parameters):
+    for _ in range(4):
+        fused_step(parameters)
+
+
 def capture(fn):
     params = make_device_parameters()
     fn(params)
@@ -69,6 +79,8 @@ def capture(fn):
 
 reference_graph = capture(eager_reference_step)
 fused_graph = capture(fused_step)
+reference_four_graph = capture(eager_reference_four_step)
+fused_four_graph = capture(fused_four_step)
 
 
 def time_graph(graph, repeats=40):
@@ -85,6 +97,12 @@ for arm in ("reference", "fused", "fused", "reference") * 3:
     arms.append((arm, time_graph(reference_graph if arm == "reference" else fused_graph)))
 reference_us = statistics.median(value for arm, value in arms if arm == "reference")
 fused_us = statistics.median(value for arm, value in arms if arm == "fused")
+four_arms = []
+for arm in ("reference", "fused", "fused", "reference") * 3:
+    graph = reference_four_graph if arm == "reference" else fused_four_graph
+    four_arms.append((arm, time_graph(graph)))
+reference_four_us = statistics.median(value for arm, value in four_arms if arm == "reference")
+fused_four_us = statistics.median(value for arm, value in four_arms if arm == "fused")
 result = {
     "device": str(device),
     "gpu": torch.musa.get_device_name(device),
@@ -95,7 +113,14 @@ result = {
     "eager_reference_graph_us_per_step": reference_us,
     "fused_graph_us_per_step": fused_us,
     "speedup_vs_eager_reference": reference_us / fused_us,
+    "eager_reference_graph_us_per_four_updates": reference_four_us,
+    "fused_graph_us_per_four_updates": fused_four_us,
+    "speedup_vs_eager_reference_four_updates": reference_four_us / fused_four_us,
+    "historical_python_dual_stream_ms": 18.2,
+    "historical_native_four_step_graph_us": 899.77,
+    "historical_ratio_scope_note": "historical values use earlier synthetic callbacks; use eager_reference/fused four-update fields for the same-workload ratio",
     "arms": arms,
+    "four_update_arms": four_arms,
     "fused_launches_per_step": 10,
     "payload_clone_count": 0,
     "payload_pack_count": 0,

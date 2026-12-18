@@ -55,7 +55,10 @@ both device kernels, then `python3 tests/hybridmuon_fused_bench.py` to record
 MUSAGraph latency and GPU-vs-CPU reference error. The eager PyTorch reference
 arm is a local composite baseline, not a measurement of the integrated
 optimizer callback. That target-device JIT and timing step is still required
-before treating these new kernels as a validated performance path.
+before treating these new kernels as a validated performance path. It records
+both one update and four repeated updates, and includes the prior 18.2 ms
+Python dual-stream and 899.77 us native four-step graph values with a scope
+note; the reference-versus-fused ratio uses matching in-process work.
 
 Run the CPU-only matrix tests with `python3 -m pytest -q tests/test_hybridmuon_fused.py`.
 
