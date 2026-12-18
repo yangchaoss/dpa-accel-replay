@@ -2,7 +2,7 @@
 
 Target the pinned host 9314b9f85 with T01, the T02 runtime wheel, this host patch and overlay, and the deepmd-musa-replay wheel. The provider is lazy. The full training autograd path is unsupported. Required replay raises before training. Auto can select a compatible evaluation lower only with compiled evaluation enabled. An unverified FP64 runtime, custom compiler or kernel provider prevents automatic capture. An ordinary installation leaves the image adapter off.
 
-Only axis E is padded. The tail uses legal index 0, nonzero vectors and a false mask. Static storage is private to a lower function, device, stream, and all argument shapes and dtypes. Frame counts are copied to fixed addresses, never padded. Extra arguments including CSR, spin and side topology are ineligible. Bound the pool using reservations, post-capture memory checks, and LRU eviction. Outputs are cloned before return. Preflight refusals use the original lower. A failure after submitting device work stops the caller to avoid a second invocation.
+Only axis E is padded. The tail uses legal index 0, nonzero vectors and a false mask. Static storage is private to a lower function, device, stream, and all argument shapes and dtypes. Frame counts are copied to fixed addresses, never padded. Extra arguments including CSR, spin and side topology are ineligible. Bound the pool using reservations, post-capture memory checks, and LRU eviction. Outputs are cloned before return. Preflight refusals and capture-build exceptions return `None` before original inputs or persistent state are touched, so the caller uses the original lower. This requires a pure lower whose warmup and capture operate only on private static inputs. A failure after graph replay has started propagates and is never retried.
 
 ## Same-card measurements
 
@@ -29,5 +29,14 @@ PYTHONPATH=/opt/dpa-training/bin:/opt/dpa-training/fp64_binary:$PYTHONPATH pytho
 The final branch additionally checks static input bytes before work. An unexpectedly large captured graph aborts. A failed post-capture check cannot trigger a second lower. Pending tickets are reclaimed when the owner disappears. The S5000 lifecycle test observed one preflight fallback, zero post-capture retries and zero remaining reserved bytes.
 
 The larger test includes native dense periodic neighbor construction at **every** call, 8 × 128 atoms, FP32 DPA4C, two elements, force plus total and atomic virial. It uses 16 synthetic geometries, four overlapping batches, two ABBA rounds, 16 calls per arm and synchronized median arm latency. Native 47.42 ms vs replay 13.11 ms gives **3.62×**. The graph captured once in 3.13 s and replayed 72 times including correctness checks. The measured saving offsets that capture cost after roughly 92 comparable calls. The same final build gave 5.55× for the descriptor and 13.09× for the 48-node prebuilt energy lower. See [final timings and all errors](results/final.json).
+
+`hybridmuon.py` supplies a separate training-side primitive: direct `ParamView`
+references preserve each parameter, gradient and state tensor in place; the
+seven-parameter Adam callback and ten-matrix Muon callback can be dispatched on
+separate MUSA streams with Event ordering. It validates cross-branch storage
+disjointness and performs no clone or concatenation. The caller supplies the
+actual optimizer update functions, so optimizer math and state semantics remain
+unchanged. `tests/test_primitives.py` covers direct aliasing, edge-only graph
+keys, pre-replay fallback and no retry after replay starts.
 
 Run tests/lifecycle.py with the runtime and replay wheels. The tests/periodic.py comparison needs the image's geometry helpers and FP64 operator on PYTHONPATH. It measures evaluations on device-resident inputs. Host conversion, stochastic training, the input pipeline and optimizer updates fall outside this measurement.

@@ -22,7 +22,9 @@ class Slot:
 
 
 def _copy(dst, src):
-    for i, (x, y) in enumerate(zip(dst, src, strict=True)):
+    if len(dst) != len(src):
+        raise ValueError("Captured input count changed")
+    for i, (x, y) in enumerate(zip(dst, src)):
         if y is None:
             continue
         if i == 3:
@@ -84,6 +86,7 @@ class ShapeBucketGraphEngine:
         self.cache = OrderedDict()
         self.count = Counter()
         self.capture_seconds = 0.0
+        self.last_capture_error = None
         self._tickets = set()
         self._finalizer = weakref.finalize(
             self, _release_tickets, self.device, self.pool, self._tickets
@@ -104,7 +107,11 @@ class ShapeBucketGraphEngine:
             self._evict()
 
     def run(self, fn, *args):
-        """A None return means an explicit pre-execution refusal."""
+        """Return None before user inputs are touched when capture cannot be used.
+
+        Capture candidates must be pure lowers: warmup/capture can execute them
+        on private static buffers. Replay failures are never caught or retried.
+        """
         if (
             torch.is_grad_enabled()
             or len(args) != 14
@@ -147,6 +154,7 @@ class ShapeBucketGraphEngine:
                 self._evict()
             self._tickets.add(ticket)
             start = perf_counter()
+            static = graph = outputs = side = None
             try:
                 torch.musa.synchronize(self.device)
                 before = torch.musa.memory_allocated(self.device)
@@ -180,10 +188,19 @@ class ShapeBucketGraphEngine:
                 self.cache[key] = slot
                 self.capture_seconds += perf_counter() - start
                 self.count["captures"] += 1
-            except BaseException:
+            except BaseException as exc:
+                self.last_capture_error = f"{type(exc).__name__}: {exc}"
                 self.cache.pop(key, None)
+                # Capture only used private static inputs. Synchronize before
+                # dropping them so a later native fallback cannot observe work
+                # from a failed graph build.
+                torch.musa.synchronize(self.device)
+                static = graph = outputs = side = None
                 self.pool.release(ticket)
-                self._tickets.remove(ticket)
+                self._tickets.discard(ticket)
+                self.count["capture_failures"] += 1
+                if isinstance(exc, Exception):
+                    return None
                 raise
         else:
             self.cache.move_to_end(key)
