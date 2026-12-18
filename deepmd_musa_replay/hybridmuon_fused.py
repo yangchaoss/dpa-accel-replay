@@ -150,13 +150,20 @@ def _get_triton_kernels():
         identity = (row[:, None] == col[None, :]).to(tl.float32)
         gram = tl.dot(x, tl.permute(x, (1, 0)), input_precision="ieee")
         transform = tl.zeros((BLOCK, BLOCK), dtype=tl.float32)
-        for idx in tl.static_range(5):
+        for idx in range(5):
             if idx == 2:
                 x = tl.dot(transform, x, input_precision="ieee")
                 gram = tl.dot(x, tl.permute(x, (1, 0)), input_precision="ieee")
-            a = COEFFICIENTS[idx][0]
-            b = COEFFICIENTS[idx][1]
-            c = COEFFICIENTS[idx][2]
+            if idx == 0:
+                a, b, c = COEFFICIENTS[0]
+            elif idx == 1:
+                a, b, c = COEFFICIENTS[1]
+            elif idx == 2:
+                a, b, c = COEFFICIENTS[2]
+            elif idx == 3:
+                a, b, c = COEFFICIENTS[3]
+            else:
+                a, b, c = COEFFICIENTS[4]
             gram_square = tl.dot(gram, gram, input_precision="ieee")
             poly = b * gram + c * gram_square
             if idx == 0 or idx == 2:
@@ -196,7 +203,7 @@ def _get_triton_kernels():
         norm = tl.sqrt(tl.sum(tl.sum(x32 * x32, axis=1), axis=0))
         denominator = tl.maximum(norm, 1.0e-7)
         x = x32 / denominator
-        for idx in tl.static_range(10):
+        for idx in range(10):
             gram = tl.dot(x, tl.permute(x, (1, 0)), input_precision="ieee")
             gram_square = tl.dot(gram, gram, input_precision="ieee")
             if idx < 8:
