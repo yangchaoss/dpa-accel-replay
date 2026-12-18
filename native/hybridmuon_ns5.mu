@@ -23,79 +23,161 @@ extern "C" __global__ void r3_hybridmuon_ns5(
 
     const int rows = matrix < 6 ? 70 : 96;
     const int elements = rows * 96;
-    const int thread = TID_X;
-    const int threads = BDIM_X;
+    const int tid = TID_X;
+    const int tx = tid & 15;
+    const int ty = tid >> 4;
 
-    __shared__ float x_a[96 * 96];
-    __shared__ float x_b[96 * 96];
-    __shared__ float gram[96 * 96];
-    __shared__ float gram_poly[96 * 96];
+    __shared__ float s_a[96 * 96];
+    __shared__ float s_b[96 * 96];
     __shared__ float norm_partials[256];
 
-    float* current = x_a;
-    float* next = x_b;
     float local_sum = 0.0f;
-    for (int index = thread; index < elements; index += threads) {
+    for (int index = tid; index < elements; index += 256) {
         const float value = update[index];
-        current[index] = value;
+        s_a[index] = value;
         local_sum += value * value;
     }
-    norm_partials[thread] = local_sum;
+    norm_partials[tid] = local_sum;
     __syncthreads();
-    for (int offset = threads / 2; offset > 0; offset >>= 1) {
-        if (thread < offset) {
-            norm_partials[thread] += norm_partials[thread + offset];
+    for (int offset = 128; offset > 0; offset >>= 1) {
+        if (tid < offset) {
+            norm_partials[tid] += norm_partials[tid + offset];
         }
         __syncthreads();
     }
     float norm = sqrtf(norm_partials[0]);
     if (norm < 1.0e-7f) norm = 1.0e-7f;
-    for (int index = thread; index < elements; index += threads) {
-        current[index] /= norm;
+    for (int index = tid; index < elements; index += 256) {
+        s_a[index] /= norm;
     }
     __syncthreads();
 
+    float x_reg[6][6];
+    float q_reg[6][6];
+    float acc[6][6];
+    float a_reg[6];
+    float b_reg[6];
+
     for (int step = 0; step < 5; ++step) {
-        for (int index = thread; index < rows * rows; index += threads) {
-            const int row = index / rows;
-            const int col = index - row * rows;
-            float sum = 0.0f;
-            for (int k = 0; k < 96; ++k) {
-                sum += current[row * 96 + k] * current[col * 96 + k];
+        #pragma unroll
+        for (int i = 0; i < 6; ++i) {
+            const int row = ty * 6 + i;
+            #pragma unroll
+            for (int j = 0; j < 6; ++j) {
+                const int col = tx * 6 + j;
+                x_reg[i][j] = row < rows ? s_a[row * 96 + col] : 0.0f;
+                acc[i][j] = 0.0f;
             }
-            gram[row * 96 + col] = sum;
+        }
+
+        // G = X X^T. Each k step reuses six A and six B values for 36 FMAs.
+        for (int k = 0; k < 96; ++k) {
+            #pragma unroll
+            for (int i = 0; i < 6; ++i) {
+                const int row = ty * 6 + i;
+                a_reg[i] = row < rows ? s_a[row * 96 + k] : 0.0f;
+            }
+            #pragma unroll
+            for (int j = 0; j < 6; ++j) {
+                const int col = tx * 6 + j;
+                b_reg[j] = col < rows ? s_a[col * 96 + k] : 0.0f;
+            }
+            #pragma unroll
+            for (int i = 0; i < 6; ++i) {
+                #pragma unroll
+                for (int j = 0; j < 6; ++j) {
+                    acc[i][j] += a_reg[i] * b_reg[j];
+                }
+            }
+        }
+        #pragma unroll
+        for (int i = 0; i < 6; ++i) {
+            const int row = ty * 6 + i;
+            #pragma unroll
+            for (int j = 0; j < 6; ++j) {
+                const int col = tx * 6 + j;
+                if (row < rows && col < rows) {
+                    s_b[row * 96 + col] = acc[i][j];
+                }
+                acc[i][j] = 0.0f;
+            }
         }
         __syncthreads();
 
-        for (int index = thread; index < rows * rows; index += threads) {
-            const int row = index / rows;
-            const int col = index - row * rows;
-            float sum = 0.0f;
-            for (int k = 0; k < rows; ++k) {
-                sum += gram[row * 96 + k] * gram[k * 96 + col];
+        // Q = G X; overwrite X only after preserving each thread's 6x6 X tile.
+        for (int k = 0; k < rows; ++k) {
+            #pragma unroll
+            for (int i = 0; i < 6; ++i) {
+                const int row = ty * 6 + i;
+                a_reg[i] = row < rows ? s_b[row * 96 + k] : 0.0f;
             }
-            gram_poly[row * 96 + col] = -4.7750f * gram[row * 96 + col]
-                                         + 2.0315f * sum;
+            #pragma unroll
+            for (int j = 0; j < 6; ++j) {
+                const int col = tx * 6 + j;
+                b_reg[j] = s_a[k * 96 + col];
+            }
+            #pragma unroll
+            for (int i = 0; i < 6; ++i) {
+                #pragma unroll
+                for (int j = 0; j < 6; ++j) {
+                    acc[i][j] += a_reg[i] * b_reg[j];
+                }
+            }
+        }
+        __syncthreads();
+        #pragma unroll
+        for (int i = 0; i < 6; ++i) {
+            const int row = ty * 6 + i;
+            #pragma unroll
+            for (int j = 0; j < 6; ++j) {
+                const int col = tx * 6 + j;
+                if (row < rows) s_a[row * 96 + col] = acc[i][j];
+                q_reg[i][j] = acc[i][j];
+                acc[i][j] = 0.0f;
+            }
         }
         __syncthreads();
 
-        for (int index = thread; index < elements; index += threads) {
-            const int row = index / 96;
-            const int col = index - row * 96;
-            float sum = 0.0f;
-            for (int k = 0; k < rows; ++k) {
-                sum += gram_poly[row * 96 + k] * current[k * 96 + col];
+        // R = G Q. Keep Q in shared memory and in the output tile registers.
+        for (int k = 0; k < rows; ++k) {
+            #pragma unroll
+            for (int i = 0; i < 6; ++i) {
+                const int row = ty * 6 + i;
+                a_reg[i] = row < rows ? s_b[row * 96 + k] : 0.0f;
             }
-            next[index] = 3.4445f * current[index] + sum;
+            #pragma unroll
+            for (int j = 0; j < 6; ++j) {
+                const int col = tx * 6 + j;
+                b_reg[j] = s_a[k * 96 + col];
+            }
+            #pragma unroll
+            for (int i = 0; i < 6; ++i) {
+                #pragma unroll
+                for (int j = 0; j < 6; ++j) {
+                    acc[i][j] += a_reg[i] * b_reg[j];
+                }
+            }
         }
         __syncthreads();
-        float* swap = current;
-        current = next;
-        next = swap;
+
+        #pragma unroll
+        for (int i = 0; i < 6; ++i) {
+            const int row = ty * 6 + i;
+            #pragma unroll
+            for (int j = 0; j < 6; ++j) {
+                const int col = tx * 6 + j;
+                if (row < rows) {
+                    s_a[row * 96 + col] = 3.4445f * x_reg[i][j]
+                                           - 4.7750f * q_reg[i][j]
+                                           + 2.0315f * acc[i][j];
+                }
+            }
+        }
+        __syncthreads();
     }
 
     const float scale = 0.18f * sqrtf(96.0f);
-    for (int index = thread; index < elements; index += threads) {
-        parameter[index] -= learning_rate * scale * current[index];
+    for (int index = tid; index < elements; index += 256) {
+        parameter[index] -= learning_rate * scale * s_a[index];
     }
 }

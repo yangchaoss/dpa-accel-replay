@@ -3,8 +3,9 @@
 This standalone path stages a private MUSA toolkit, builds a host MTRTC
 compiler helper and a `libmusa` driver bridge, compiles the vector probe and
 FP32 Gram/NS5 `.mu` kernels to MUBINs, and launches them from Python. The
-HybridMuon CTA keeps its recurrence intermediates in 145 KiB of shared memory
-and uses one 256-thread block per matrix, with no global recurrence workspace.
+HybridMuon CTA keeps two 96x96 buffers (72 KiB) plus the norm reduction in
+73 KiB of shared memory and uses one 256-thread block per matrix, with no
+global recurrence workspace.
 
 Set `CXX`, `MUSA_DEVICE_TOOLKIT`, `MUSA_RUNTIME_DIR`, `MUSA_RTC_INCLUDE`,
 `MUSA_DRIVER_INCLUDE`, `MUSA_DRIVER_LIBRARY_DIR`, and `R3_BUILD_DIR` for the
