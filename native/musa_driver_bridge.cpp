@@ -86,9 +86,8 @@ extern "C" int r3_musa_load_hybrid_module(const char* path) {
 }
 
 extern "C" int r3_musa_launch_hybridmuon_ns5(
-    void** updates, void** parameters, void* workspace, float learning_rate,
-    void* stream) {
-    if (hybridmuon_ns5 == nullptr || updates == nullptr || parameters == nullptr || workspace == nullptr) {
+    void** updates, void** parameters, float learning_rate, void* stream) {
+    if (hybridmuon_ns5 == nullptr || updates == nullptr || parameters == nullptr) {
         return static_cast<int>(MUSA_ERROR_INVALID_VALUE);
     }
     for (int index = 0; index < 10; ++index) {
@@ -96,14 +95,13 @@ extern "C" int r3_musa_launch_hybridmuon_ns5(
             return static_cast<int>(MUSA_ERROR_INVALID_VALUE);
         }
     }
-    void* arguments[22];
+    void* arguments[21];
     for (int index = 0; index < 10; ++index) {
         arguments[index] = &updates[index];
         arguments[index + 10] = &parameters[index];
     }
-    arguments[20] = &workspace;
-    arguments[21] = &learning_rate;
+    arguments[20] = &learning_rate;
     return static_cast<int>(muLaunchKernel(
-        hybridmuon_ns5, 10, 1, 1, 128, 1, 1, 0,
+        hybridmuon_ns5, 10, 1, 1, 256, 1, 1, 0,
         reinterpret_cast<MUstream>(stream), arguments, nullptr));
 }

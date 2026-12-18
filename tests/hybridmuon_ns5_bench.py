@@ -13,7 +13,6 @@ import torch
 
 
 SHAPES = [(70, 96)] * 6 + [(96, 96)] * 4
-WORKSPACE_FLOATS_PER_MATRIX = 4 * 96 * 96
 
 
 def cpu_reference(update: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
@@ -55,7 +54,6 @@ def bind_bridge(path: Path):
     bridge.r3_musa_launch_hybridmuon_ns5.argtypes = [
         ctypes.POINTER(ctypes.c_void_p),
         ctypes.POINTER(ctypes.c_void_p),
-        ctypes.c_void_p,
         ctypes.c_float,
         ctypes.c_void_p,
     ]
@@ -64,7 +62,7 @@ def bind_bridge(path: Path):
     return bridge
 
 
-def launch(bridge, updates, parameters, workspace, learning_rate: float) -> None:
+def launch(bridge, updates, parameters, learning_rate: float) -> None:
     update_ptrs = (ctypes.c_void_p * 10)(
         *(ctypes.c_void_p(t.data_ptr()) for t in updates)
     )
@@ -74,7 +72,6 @@ def launch(bridge, updates, parameters, workspace, learning_rate: float) -> None
     status = bridge.r3_musa_launch_hybridmuon_ns5(
         update_ptrs,
         parameter_ptrs,
-        ctypes.c_void_p(workspace.data_ptr()),
         ctypes.c_float(learning_rate),
         current_stream_handle(),
     )
@@ -139,9 +136,6 @@ def main() -> None:
     updates_cpu = [torch.randn(shape, dtype=torch.float32) for shape in SHAPES]
     updates = [tensor.to(device) for tensor in updates_cpu]
     parameters = [torch.zeros(shape, dtype=torch.float32, device=device) for shape in SHAPES]
-    workspace = torch.empty(
-        (10 * WORKSPACE_FLOATS_PER_MATRIX,), dtype=torch.float32, device=device
-    )
     bridge = bind_bridge(args.build_dir / "libmusa_driver_bridge.so")
     status = bridge.r3_musa_load_hybrid_module(
         str(args.build_dir / "hybridmuon_ns5.mubin").encode()
@@ -151,7 +145,7 @@ def main() -> None:
 
     learning_rate = 3.0e-4
     scale = 0.18 * math.sqrt(96.0)
-    launch(bridge, updates, parameters, workspace, learning_rate)
+    launch(bridge, updates, parameters, learning_rate)
     torch.musa.synchronize(device)
 
     fp32_errors = []
@@ -168,7 +162,7 @@ def main() -> None:
     ]
     single_graph = torch.musa.MUSAGraph()
     with torch.no_grad(), torch.musa.graph(single_graph):
-        launch(bridge, updates, one_step_parameters, workspace, learning_rate)
+        launch(bridge, updates, one_step_parameters, learning_rate)
     torch.musa.synchronize(device)
     for _ in range(10):
         single_graph.replay()
@@ -181,7 +175,7 @@ def main() -> None:
     four_step_graph = torch.musa.MUSAGraph()
     with torch.no_grad(), torch.musa.graph(four_step_graph):
         for _ in range(4):
-            launch(bridge, updates, four_step_parameters, workspace, learning_rate)
+            launch(bridge, updates, four_step_parameters, learning_rate)
     torch.musa.synchronize(device)
     for _ in range(5):
         four_step_graph.replay()

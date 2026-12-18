@@ -7,7 +7,7 @@ extern "C" __global__ void r3_hybridmuon_ns5(
     float* parameter3, float* parameter4, float* parameter5,
     float* parameter6, float* parameter7, float* parameter8,
     float* parameter9,
-    float* workspace, float learning_rate) {
+    float learning_rate) {
     const int matrix = BID_X;
     const float* update = update0;
     float* parameter = parameter0;
@@ -23,23 +23,24 @@ extern "C" __global__ void r3_hybridmuon_ns5(
 
     const int rows = matrix < 6 ? 70 : 96;
     const int elements = rows * 96;
-    const int square_elements = 96 * 96;
     const int thread = TID_X;
     const int threads = BDIM_X;
-    const int workspace_stride = 4 * square_elements;
-    float* matrix_workspace = workspace + matrix * workspace_stride;
-    float* x0 = matrix_workspace;
-    float* x1 = matrix_workspace + square_elements;
-    float* gram = matrix_workspace + 2 * square_elements;
-    float* gram_square = matrix_workspace + 3 * square_elements;
 
-    __shared__ float norm_partials[128];
-    float partial = 0.0f;
+    __shared__ float x_a[96 * 96];
+    __shared__ float x_b[96 * 96];
+    __shared__ float gram[96 * 96];
+    __shared__ float gram_poly[96 * 96];
+    __shared__ float norm_partials[256];
+
+    float* current = x_a;
+    float* next = x_b;
+    float local_sum = 0.0f;
     for (int index = thread; index < elements; index += threads) {
         const float value = update[index];
-        partial += value * value;
+        current[index] = value;
+        local_sum += value * value;
     }
-    norm_partials[thread] = partial;
+    norm_partials[thread] = local_sum;
     __syncthreads();
     for (int offset = threads / 2; offset > 0; offset >>= 1) {
         if (thread < offset) {
@@ -50,7 +51,7 @@ extern "C" __global__ void r3_hybridmuon_ns5(
     float norm = sqrtf(norm_partials[0]);
     if (norm < 1.0e-7f) norm = 1.0e-7f;
     for (int index = thread; index < elements; index += threads) {
-        x0[index] = update[index] / norm;
+        current[index] /= norm;
     }
     __syncthreads();
 
@@ -60,7 +61,7 @@ extern "C" __global__ void r3_hybridmuon_ns5(
             const int col = index - row * rows;
             float sum = 0.0f;
             for (int k = 0; k < 96; ++k) {
-                sum += x0[row * 96 + k] * x0[col * 96 + k];
+                sum += current[row * 96 + k] * current[col * 96 + k];
             }
             gram[row * 96 + col] = sum;
         }
@@ -73,8 +74,8 @@ extern "C" __global__ void r3_hybridmuon_ns5(
             for (int k = 0; k < rows; ++k) {
                 sum += gram[row * 96 + k] * gram[k * 96 + col];
             }
-            gram_square[row * 96 + col] = -4.7750f * gram[row * 96 + col]
-                                           + 2.0315f * sum;
+            gram_poly[row * 96 + col] = -4.7750f * gram[row * 96 + col]
+                                         + 2.0315f * sum;
         }
         __syncthreads();
 
@@ -83,18 +84,18 @@ extern "C" __global__ void r3_hybridmuon_ns5(
             const int col = index - row * 96;
             float sum = 0.0f;
             for (int k = 0; k < rows; ++k) {
-                sum += gram_square[row * 96 + k] * x0[k * 96 + col];
+                sum += gram_poly[row * 96 + k] * current[k * 96 + col];
             }
-            x1[index] = 3.4445f * x0[index] + sum;
+            next[index] = 3.4445f * current[index] + sum;
         }
         __syncthreads();
-        float* swap = x0;
-        x0 = x1;
-        x1 = swap;
+        float* swap = current;
+        current = next;
+        next = swap;
     }
 
     const float scale = 0.18f * sqrtf(96.0f);
     for (int index = thread; index < elements; index += threads) {
-        parameter[index] -= learning_rate * scale * x0[index];
+        parameter[index] -= learning_rate * scale * current[index];
     }
 }
