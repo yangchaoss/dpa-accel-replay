@@ -39,4 +39,24 @@ actual optimizer update functions, so optimizer math and state semantics remain
 unchanged. `tests/test_primitives.py` covers direct aliasing, edge-only graph
 keys, pre-replay fallback and no retry after replay starts.
 
+`hybridmuon_fused.py` adds actual Triton device kernels for the DPA4C matrix
+group: six 70x96 Gram/Polar-Express updates (five steps with the native restart)
+and four 96x96 BF16 Newton-Schulz updates (eight fast plus two polish steps).
+Each matrix is read from its original update and parameter storage, and one
+kernel computes its orthogonalized update, scaling, damping and in-place
+parameter update. The ten-matrix wrapper launches ten kernels and performs no
+payload clone or pack. The Nesterov updates and any Magma damping are inputs to
+this primitive; their producer and the seven Adam updates remain caller-owned.
+
+CPU numerical tests compare the independent reference formulas against the
+native recurrence for all ten shapes. On a S5000 image with `torch_musa` and its
+matching Triton backend, run `python3 tests/compile_hybridmuon_musa.py` to JIT
+both device kernels, then `python3 tests/hybridmuon_fused_bench.py` to record
+MUSAGraph latency and GPU-vs-CPU reference error. The eager PyTorch reference
+arm is a local composite baseline, not a measurement of the integrated
+optimizer callback. That target-device JIT and timing step is still required
+before treating these new kernels as a validated performance path.
+
+Run the CPU-only matrix tests with `python3 -m pytest -q tests/test_hybridmuon_fused.py`.
+
 Run tests/lifecycle.py with the runtime and replay wheels. The tests/periodic.py comparison needs the image's geometry helpers and FP64 operator on PYTHONPATH. It measures evaluations on device-resident inputs. Host conversion, stochastic training, the input pipeline and optimizer updates fall outside this measurement.

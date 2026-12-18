@@ -1,0 +1,308 @@
+# SPDX-License-Identifier: LGPL-3.0-or-later
+"""Single-launch Triton Muon matrix updates for the DPA4C small-matrix set.
+
+The caller supplies the already-computed Nesterov update and its original
+parameter storage. Each matrix is read directly and updated in place. The
+rectangular path follows the native five-step Gram/Polar-Express recurrence;
+the square path follows native 8-fast + 2-polish Newton-Schulz.
+"""
+
+from __future__ import annotations
+
+import math
+from functools import lru_cache
+from typing import Optional, Sequence
+
+import torch
+
+
+_GRAM_UNMODIFIED = (
+    (8.28721201814563, -23.595886519098837, 17.300387312530933),
+    (4.107059111542203, -2.9478499167379106, 0.5448431082926601),
+    (3.9486908534822946, -2.908902115962949, 0.5518191394370137),
+    (3.3184196573706015, -2.488488024314874, 0.51004894012372),
+    (2.300652019954817, -1.6689039845747493, 0.4188073119525673),
+)
+_GRAM_COEFFICIENTS = tuple(
+    (a / 1.05, b / 1.05**3, c / 1.05**5) for a, b, c in _GRAM_UNMODIFIED
+)
+_NS_FAST = (3.4445, -4.7750, 2.0315)
+_NS_POLISH = (2.0, -1.5, 0.5)
+_NS_EPS = 1.0e-7
+
+
+def _gram_reference(update: torch.Tensor) -> torch.Tensor:
+    original_dtype = update.dtype
+    x = update.to(torch.float32).unsqueeze(0)
+    transposed = x.shape[-2] > x.shape[-1]
+    if transposed:
+        x = x.transpose(-2, -1)
+    x = (x / (x.norm(dim=(-2, -1), keepdim=True) + _NS_EPS)).to(torch.float16)
+    gram = torch.bmm(x, x.transpose(-2, -1))
+    identity = torch.eye(gram.shape[-1], dtype=x.dtype, device=x.device).unsqueeze(0)
+    transform = None
+    for idx, (a, b, c) in enumerate(_GRAM_COEFFICIENTS):
+        if idx == 2:
+            x = torch.bmm(transform, x)
+            gram = torch.bmm(x, x.transpose(-2, -1))
+            transform = None
+        poly = torch.baddbmm(gram, gram, gram, beta=b, alpha=c)
+        if idx in (0, 2):
+            transform = poly + a * identity
+        else:
+            transform = torch.baddbmm(transform, transform, poly, beta=a, alpha=1.0)
+        if idx < len(_GRAM_COEFFICIENTS) - 1 and idx + 1 != 2:
+            gram_poly = torch.baddbmm(gram, gram, poly, beta=a, alpha=1.0)
+            gram = torch.baddbmm(gram_poly, poly, gram_poly, beta=a, alpha=1.0)
+    result = torch.bmm(transform, x)
+    if transposed:
+        result = result.transpose(-2, -1)
+    return result[0].to(original_dtype)
+
+
+def _square_reference(update: torch.Tensor) -> torch.Tensor:
+    x = update.to(torch.bfloat16).unsqueeze(0)
+    transposed = x.shape[-2] > x.shape[-1]
+    if transposed:
+        x = x.transpose(-2, -1)
+    x = x / x.norm(dim=(-2, -1), keepdim=True).clamp(min=_NS_EPS)
+    for steps, (a, b, c) in ((8, _NS_FAST), (2, _NS_POLISH)):
+        for _ in range(steps):
+            gram = torch.bmm(x, x.transpose(-2, -1))
+            poly = torch.baddbmm(gram, gram, gram, beta=b, alpha=c)
+            x = torch.baddbmm(x, poly, x, beta=a, alpha=1.0)
+    if transposed:
+        x = x.transpose(-2, -1)
+    return x[0]
+
+
+def reference_hybridmuon_orthogonalize(update: torch.Tensor) -> torch.Tensor:
+    """CPU-capable reference for the native rectangular and square routes."""
+    if update.ndim != 2 or not update.is_floating_point():
+        raise ValueError("Muon update must be a floating-point matrix")
+    rows, cols = update.shape
+    if rows == cols:
+        return _square_reference(update)
+    return _gram_reference(update)
+
+
+def reference_hybridmuon_step_(
+    parameters: Sequence[torch.Tensor],
+    updates: Sequence[torch.Tensor],
+    *,
+    learning_rate: float,
+    coefficient: float = 0.18,
+    damping: Optional[Sequence[float]] = None,
+) -> None:
+    """Apply the CPU/PyTorch reference update to direct parameter tensors."""
+    if len(parameters) != len(updates):
+        raise ValueError("parameter and update counts must match")
+    if damping is None:
+        damping = [1.0] * len(parameters)
+    if len(damping) != len(parameters):
+        raise ValueError("one damping scale is required per matrix")
+    with torch.no_grad():
+        for parameter, update, damp in zip(parameters, updates, damping):
+            orthogonal = reference_hybridmuon_orthogonalize(update)
+            scale = coefficient * math.sqrt(max(parameter.shape))
+            if parameter.shape[0] == parameter.shape[1]:
+                orthogonal = (orthogonal * scale).to(orthogonal.dtype)
+                orthogonal = (orthogonal * damp).to(orthogonal.dtype)
+            else:
+                orthogonal = orthogonal * (scale * damp)
+            parameter.add_(orthogonal, alpha=-learning_rate)
+
+
+@lru_cache(maxsize=1)
+def _get_triton_kernels():
+    import triton
+    import triton.language as tl
+
+    @triton.jit
+    def gram_ns5_update(
+        update_ptr,
+        parameter_ptr,
+        update_s0,
+        update_s1,
+        parameter_s0,
+        parameter_s1,
+        LR: tl.constexpr,
+        SCALE: tl.constexpr,
+        DAMPING: tl.constexpr,
+        ROWS: tl.constexpr,
+        COLS: tl.constexpr,
+        BLOCK: tl.constexpr,
+        COEFFICIENTS: tl.constexpr,
+    ):
+        row = tl.arange(0, BLOCK)
+        col = tl.arange(0, BLOCK)
+        offsets = row[:, None] * update_s0 + col[None, :] * update_s1
+        valid = (row[:, None] < ROWS) & (col[None, :] < COLS)
+        x32 = tl.load(update_ptr + offsets, mask=valid, other=0.0).to(tl.float32)
+        norm = tl.sqrt(tl.sum(tl.sum(x32 * x32, axis=1), axis=0))
+        x = (x32 / (norm + 1.0e-7)).to(tl.float16)
+        identity = (row[:, None] == col[None, :]).to(tl.float16)
+        gram = tl.dot(x, tl.permute(x, (1, 0))).to(tl.float16)
+        transform = tl.zeros((BLOCK, BLOCK), dtype=tl.float16)
+        for idx in tl.static_range(5):
+            if idx == 2:
+                x = tl.dot(transform, x).to(tl.float16)
+                gram = tl.dot(x, tl.permute(x, (1, 0))).to(tl.float16)
+            a = COEFFICIENTS[idx][0]
+            b = COEFFICIENTS[idx][1]
+            c = COEFFICIENTS[idx][2]
+            gram_square = tl.dot(gram, gram).to(tl.float16)
+            poly = (b * gram.to(tl.float32) + c * gram_square.to(tl.float32)).to(tl.float16)
+            if idx == 0 or idx == 2:
+                transform = (poly.to(tl.float32) + a * identity.to(tl.float32)).to(tl.float16)
+            else:
+                transform = (
+                    a * transform.to(tl.float32)
+                    + tl.dot(transform, poly)
+                ).to(tl.float16)
+            if idx < 4 and idx + 1 != 2:
+                gram_poly = (a * gram.to(tl.float32) + tl.dot(gram, poly)).to(tl.float16)
+                gram = (a * gram_poly.to(tl.float32) + tl.dot(poly, gram_poly)).to(tl.float16)
+        orthogonal = tl.dot(transform, x).to(tl.float16).to(tl.float32)
+        orthogonal = orthogonal * SCALE * DAMPING
+        parameter_offsets = row[:, None] * parameter_s0 + col[None, :] * parameter_s1
+        parameter = tl.load(parameter_ptr + parameter_offsets, mask=valid, other=0.0).to(tl.float32)
+        updated = parameter - LR * orthogonal
+        tl.store(parameter_ptr + parameter_offsets, updated, mask=valid)
+
+    @triton.jit
+    def square_ns10_update(
+        update_ptr,
+        parameter_ptr,
+        update_s0,
+        update_s1,
+        parameter_s0,
+        parameter_s1,
+        LR: tl.constexpr,
+        SCALE: tl.constexpr,
+        DAMPING: tl.constexpr,
+        ROWS: tl.constexpr,
+        COLS: tl.constexpr,
+        BLOCK: tl.constexpr,
+    ):
+        row = tl.arange(0, BLOCK)
+        col = tl.arange(0, BLOCK)
+        offsets = row[:, None] * update_s0 + col[None, :] * update_s1
+        valid = (row[:, None] < ROWS) & (col[None, :] < COLS)
+        x0 = tl.load(update_ptr + offsets, mask=valid, other=0.0).to(tl.bfloat16)
+        x32 = x0.to(tl.float32)
+        norm = tl.sqrt(tl.sum(tl.sum(x32 * x32, axis=1), axis=0))
+        denominator = tl.maximum(norm, 1.0e-7)
+        x = (x32 / denominator).to(tl.bfloat16)
+        for idx in tl.static_range(10):
+            gram = tl.dot(x, tl.permute(x, (1, 0))).to(tl.bfloat16)
+            gram_square = tl.dot(gram, gram).to(tl.bfloat16)
+            if idx < 8:
+                a = 3.4445
+                b = -4.7750
+                c = 2.0315
+            else:
+                a = 2.0
+                b = -1.5
+                c = 0.5
+            poly = (b * gram.to(tl.float32) + c * gram_square.to(tl.float32)).to(tl.bfloat16)
+            x = (a * x.to(tl.float32) + tl.dot(poly, x)).to(tl.bfloat16)
+        orthogonal = x.to(tl.float32)
+        orthogonal = (orthogonal * SCALE).to(tl.bfloat16).to(tl.float32)
+        orthogonal = (orthogonal * DAMPING).to(tl.bfloat16).to(tl.float32)
+        parameter_offsets = row[:, None] * parameter_s0 + col[None, :] * parameter_s1
+        parameter = tl.load(parameter_ptr + parameter_offsets, mask=valid, other=0.0).to(tl.float32)
+        updated = parameter - LR * orthogonal
+        tl.store(parameter_ptr + parameter_offsets, updated, mask=valid)
+
+    return triton, gram_ns5_update, square_ns10_update
+
+
+@torch.no_grad()
+def fused_hybridmuon_update_(
+    parameter: torch.Tensor,
+    nesterov_update: torch.Tensor,
+    *,
+    learning_rate: float,
+    matrix_scale: Optional[float] = None,
+    damping: float = 1.0,
+    coefficient: float = 0.18,
+) -> None:
+    """Fuse one native Gram-5 or square-NS10 update into one Triton launch.
+
+    This operation never clones, concatenates or packs tensor payloads. The
+    caller supplies the Nesterov update and any already-computed Magma damping.
+    """
+    if parameter.device.type != "musa" or nesterov_update.device != parameter.device:
+        raise RuntimeError("the fused HybridMuon kernel requires same-device MUSA tensors")
+    if parameter.ndim != 2 or parameter.shape != nesterov_update.shape:
+        raise ValueError("parameter and Nesterov update must be equally shaped matrices")
+    if nesterov_update.dtype != torch.float32 or not parameter.is_floating_point():
+        raise ValueError("the fused HybridMuon kernel expects FP32 Nesterov updates")
+    rows, cols = parameter.shape
+    if rows > 128 or cols > 128 or rows > cols:
+        raise ValueError("the fused kernel supports wide matrices up to 128x128")
+    if rows == cols and (rows, cols) != (96, 96):
+        raise ValueError("the square DPA4C fused path is specialized for 96x96")
+    if rows != cols and (rows, cols) != (70, 96):
+        raise ValueError("the rectangular DPA4C fused path is specialized for 70x96")
+    if parameter.untyped_storage()._cdata == nesterov_update.untyped_storage()._cdata:
+        raise ValueError("parameter and Nesterov update must not alias storage")
+    if not math.isfinite(learning_rate) or not math.isfinite(damping) or damping < 0:
+        raise ValueError("learning rate and damping must be finite; damping must be nonnegative")
+    scale = coefficient * math.sqrt(max(rows, cols)) if matrix_scale is None else float(matrix_scale)
+    if not math.isfinite(scale):
+        raise ValueError("matrix scale must be finite")
+    triton, gram_kernel, square_kernel = _get_triton_kernels()
+    block = triton.next_power_of_2(max(rows, cols))
+    args = (
+        nesterov_update,
+        parameter,
+        nesterov_update.stride(0),
+        nesterov_update.stride(1),
+        parameter.stride(0),
+        parameter.stride(1),
+        float(learning_rate),
+        float(scale),
+        float(damping),
+        rows,
+        cols,
+        block,
+    )
+    if rows == cols:
+        square_kernel[(1,)](*args, num_warps=8, enable_fp_fusion=False)
+    else:
+        gram_kernel[(1,)](*args, _GRAM_COEFFICIENTS, num_warps=8, enable_fp_fusion=False)
+
+
+@torch.no_grad()
+def fused_hybridmuon_step_(
+    parameters: Sequence[torch.Tensor],
+    nesterov_updates: Sequence[torch.Tensor],
+    *,
+    learning_rate: float,
+    coefficient: float = 0.18,
+    damping: Optional[Sequence[float]] = None,
+    matrix_scales: Optional[Sequence[float]] = None,
+) -> None:
+    """Launch one fused device kernel for each of the ten direct matrix views."""
+    if len(parameters) != 10 or len(nesterov_updates) != 10:
+        raise ValueError("DPA4C HybridMuon fused step expects six 70x96 and four 96x96 matrices")
+    if damping is None:
+        damping = [1.0] * 10
+    if len(damping) != 10:
+        raise ValueError("one damping scale is required for each matrix")
+    if matrix_scales is not None and len(matrix_scales) != 10:
+        raise ValueError("one explicit matrix scale is required for each matrix")
+    expected = [(70, 96)] * 6 + [(96, 96)] * 4
+    if [tuple(t.shape) for t in parameters] != expected:
+        raise ValueError("matrix order must be six 70x96 followed by four 96x96 tensors")
+    for idx, (parameter, update, damp) in enumerate(zip(parameters, nesterov_updates, damping)):
+        fused_hybridmuon_update_(
+            parameter,
+            update,
+            learning_rate=learning_rate,
+            matrix_scale=None if matrix_scales is None else float(matrix_scales[idx]),
+            damping=float(damp),
+            coefficient=coefficient,
+        )
