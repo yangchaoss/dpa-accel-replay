@@ -16,6 +16,7 @@ import torch_musa  # noqa: F401
 from deepmd_musa_replay.hybridmuon_fused import (
     fused_hybridmuon_step_,
     reference_hybridmuon_orthogonalize,
+    reference_hybridmuon_orthogonalize_fp64,
     reference_hybridmuon_step_,
 )
 
@@ -34,12 +35,16 @@ fused_hybridmuon_step_(
     matrix_scales=[1.0] * 10,
 )
 torch.musa.synchronize(device)
-reference_orthogonal = [reference_hybridmuon_orthogonalize(u) for u in cpu_updates]
-comparison_errors = [
-    float((actual.cpu() + expected).abs().max())
+reference_orthogonal = [reference_hybridmuon_orthogonalize_fp64(u) for u in cpu_updates]
+absolute_errors = [
+    float((actual.cpu().double() + expected).abs().max())
     for actual, expected in zip(parity_parameters, reference_orthogonal)
 ]
-assert max(comparison_errors) <= 2.0e-2, max(comparison_errors)
+relative_errors = [
+    error / max(float(expected.abs().max()), 1.0e-30)
+    for error, expected in zip(absolute_errors, reference_orthogonal)
+]
+assert max(relative_errors) < 1.0e-5, max(relative_errors)
 assert all(torch.isfinite(p).all() for p in parity_parameters)
 
 
@@ -117,7 +122,9 @@ result = {
     "matrix_shapes": [list(shape) for shape in shapes],
     "rectangular_algorithm": "native five-step Gram/Polar-Express with restart after iteration 2",
     "square_algorithm": "native eight fast plus two polish Newton-Schulz steps",
-    "cpu_reference_max_abs": max(comparison_errors),
+    "reference": "independent CPU FP64; FP32 Triton accumulation",
+    "cpu_reference_max_abs": max(absolute_errors),
+    "cpu_reference_max_relative_inf": max(relative_errors),
     "eager_reference_us_per_step": reference_us,
     "fused_graph_us_per_step": fused_us,
     "speedup_vs_eager_reference": reference_us / fused_us,
@@ -129,7 +136,7 @@ result = {
     "historical_ratio_scope_note": "historical values use earlier synthetic callbacks; use eager_reference/fused four-update fields for the same-workload ratio",
     "arms": arms,
     "four_update_arms": four_arms,
-    "fused_launches_per_step": 2,
+    "fused_launches_per_step": 1,
     "payload_clone_count": 0,
     "payload_pack_count": 0,
 }

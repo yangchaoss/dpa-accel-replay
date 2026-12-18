@@ -11,13 +11,14 @@ from deepmd_musa_replay.hybridmuon_fused import (
     _NS_POLISH,
     fused_hybridmuon_step_,
     reference_hybridmuon_orthogonalize,
+    reference_hybridmuon_orthogonalize_fp64,
     reference_hybridmuon_step_,
 )
 
 
 def _independent_reference(update):
     if update.shape[0] == update.shape[1]:
-        x = update.to(torch.bfloat16).unsqueeze(0)
+        x = update.to(torch.float64).unsqueeze(0)
         norm = x.norm(dim=(-2, -1), keepdim=True).clamp(min=_NS_EPS)
         x = x / norm
         for count, coefficients in ((8, _NS_FAST), (2, _NS_POLISH)):
@@ -33,8 +34,8 @@ def _independent_reference(update):
         for a, b, c in _GRAM_UNMODIFIED
     )
     assert coefficients == _GRAM_COEFFICIENTS
-    x = update.float().unsqueeze(0)
-    x = (x / (x.norm(dim=(-2, -1), keepdim=True) + _NS_EPS)).half()
+    x = update.double().unsqueeze(0)
+    x = x / (x.norm(dim=(-2, -1), keepdim=True) + _NS_EPS)
     gram = torch.bmm(x, x.transpose(-2, -1))
     identity = torch.eye(x.shape[-2], dtype=x.dtype).unsqueeze(0)
     transform = None
@@ -50,21 +51,34 @@ def _independent_reference(update):
         if idx < 4 and idx + 1 != 2:
             gram_poly = torch.baddbmm(gram, gram, poly, beta=a, alpha=1.0)
             gram = torch.baddbmm(gram_poly, poly, gram_poly, beta=a, alpha=1.0)
-    return torch.bmm(transform, x)[0].float()
+    return torch.bmm(transform, x)[0]
 
 
-def test_cpu_reference_matches_independent_native_math_for_all_ten_shapes():
+def test_cpu_fp64_reference_matches_independent_fp64_math_for_all_ten_shapes():
     torch.manual_seed(20261218)
     shapes = [(70, 96)] * 6 + [(96, 96)] * 4
     max_errors = []
     for shape in shapes:
         update = torch.randn(shape, dtype=torch.float32)
-        actual = reference_hybridmuon_orthogonalize(update)
+        actual = reference_hybridmuon_orthogonalize_fp64(update)
         expected = _independent_reference(update)
-        torch.testing.assert_close(actual, expected, atol=1e-6, rtol=1e-6)
+        torch.testing.assert_close(actual, expected, atol=1e-10, rtol=1e-10)
         assert actual.shape == shape and torch.isfinite(actual).all()
-        max_errors.append((actual.float() - expected.float()).abs().max().item())
-    assert max(max_errors) == 0.0
+        max_errors.append((actual - expected).abs().max().item())
+    assert max(max_errors) < 1.0e-12
+
+
+def test_fp32_reference_remains_finite_and_close_to_fp64_for_all_shapes():
+    torch.manual_seed(771)
+    shapes = [(70, 96)] * 6 + [(96, 96)] * 4
+    relative_errors = []
+    for shape in shapes:
+        update = torch.randn(shape, dtype=torch.float32)
+        actual = reference_hybridmuon_orthogonalize(update).double()
+        expected = reference_hybridmuon_orthogonalize_fp64(update)
+        denominator = expected.abs().max().clamp_min(1.0e-30)
+        relative_errors.append((actual - expected).abs().max() / denominator)
+    assert max(float(error) for error in relative_errors) < 2.0e-5
 
 
 def test_cpu_parameter_update_uses_native_per_shape_scaling():
@@ -77,11 +91,7 @@ def test_cpu_parameter_update_uses_native_per_shape_scaling():
     for parameter, update in zip(expected, updates):
         orthogonal = _independent_reference(update)
         scale = 0.18 * max(parameter.shape) ** 0.5
-        if parameter.shape[0] == parameter.shape[1]:
-            orthogonal = (orthogonal * scale).to(orthogonal.dtype)
-        else:
-            orthogonal = orthogonal * scale
-        parameter.add_(orthogonal, alpha=-rate)
+        parameter.add_(orthogonal.float(), alpha=-rate * scale)
     reference_hybridmuon_step_(parameters, updates, learning_rate=rate)
     for actual, target in zip(parameters, expected):
         torch.testing.assert_close(actual, target, atol=1e-6, rtol=1e-6)

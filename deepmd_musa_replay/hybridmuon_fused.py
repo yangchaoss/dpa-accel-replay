@@ -31,15 +31,16 @@ _NS_POLISH = (2.0, -1.5, 0.5)
 _NS_EPS = 1.0e-7
 
 
-def _gram_reference(update: torch.Tensor) -> torch.Tensor:
-    original_dtype = update.dtype
-    x = update.to(torch.float32).unsqueeze(0)
+def _gram_reference(
+    update: torch.Tensor, dtype: torch.dtype, device: torch.device | str
+) -> torch.Tensor:
+    x = update.to(device=device, dtype=dtype).unsqueeze(0)
     transposed = x.shape[-2] > x.shape[-1]
     if transposed:
         x = x.transpose(-2, -1)
-    x = (x / (x.norm(dim=(-2, -1), keepdim=True) + _NS_EPS)).to(torch.float16)
+    x = x / (x.norm(dim=(-2, -1), keepdim=True) + _NS_EPS)
     gram = torch.bmm(x, x.transpose(-2, -1))
-    identity = torch.eye(gram.shape[-1], dtype=x.dtype, device=x.device).unsqueeze(0)
+    identity = torch.eye(gram.shape[-1], dtype=dtype).unsqueeze(0)
     transform = None
     for idx, (a, b, c) in enumerate(_GRAM_COEFFICIENTS):
         if idx == 2:
@@ -57,11 +58,13 @@ def _gram_reference(update: torch.Tensor) -> torch.Tensor:
     result = torch.bmm(transform, x)
     if transposed:
         result = result.transpose(-2, -1)
-    return result[0].to(original_dtype)
+    return result[0]
 
 
-def _square_reference(update: torch.Tensor) -> torch.Tensor:
-    x = update.to(torch.bfloat16).unsqueeze(0)
+def _square_reference(
+    update: torch.Tensor, dtype: torch.dtype, device: torch.device | str
+) -> torch.Tensor:
+    x = update.to(device=device, dtype=dtype).unsqueeze(0)
     transposed = x.shape[-2] > x.shape[-1]
     if transposed:
         x = x.transpose(-2, -1)
@@ -77,13 +80,21 @@ def _square_reference(update: torch.Tensor) -> torch.Tensor:
 
 
 def reference_hybridmuon_orthogonalize(update: torch.Tensor) -> torch.Tensor:
-    """CPU-capable reference for the native rectangular and square routes."""
+    """FP32 PyTorch reference that stays on the input device for timing."""
     if update.ndim != 2 or not update.is_floating_point():
         raise ValueError("Muon update must be a floating-point matrix")
     rows, cols = update.shape
-    if rows == cols:
-        return _square_reference(update)
-    return _gram_reference(update)
+    reference = _square_reference if rows == cols else _gram_reference
+    return reference(update, torch.float32, update.device)
+
+
+def reference_hybridmuon_orthogonalize_fp64(update: torch.Tensor) -> torch.Tensor:
+    """Independent CPU FP64 oracle for the DPA4C matrix recurrences."""
+    if update.ndim != 2 or not update.is_floating_point():
+        raise ValueError("Muon update must be a floating-point matrix")
+    rows, cols = update.shape
+    reference = _square_reference if rows == cols else _gram_reference
+    return reference(update, torch.float64, torch.device("cpu"))
 
 
 def reference_hybridmuon_step_(
@@ -105,12 +116,7 @@ def reference_hybridmuon_step_(
         for parameter, update, damp in zip(parameters, updates, damping):
             orthogonal = reference_hybridmuon_orthogonalize(update)
             scale = coefficient * math.sqrt(max(parameter.shape))
-            if parameter.shape[0] == parameter.shape[1]:
-                orthogonal = (orthogonal * scale).to(orthogonal.dtype)
-                orthogonal = (orthogonal * damp).to(orthogonal.dtype)
-            else:
-                orthogonal = orthogonal * (scale * damp)
-            parameter.add_(orthogonal, alpha=-learning_rate)
+            parameter.add_(orthogonal, alpha=-learning_rate * scale * damp)
 
 
 @lru_cache(maxsize=1)
@@ -140,30 +146,27 @@ def _get_triton_kernels():
         valid = (row[:, None] < ROWS) & (col[None, :] < COLS)
         x32 = tl.load(update_ptr + offsets, mask=valid, other=0.0).to(tl.float32)
         norm = tl.sqrt(tl.sum(tl.sum(x32 * x32, axis=1), axis=0))
-        x = (x32 / (norm + 1.0e-7)).to(tl.float16)
-        identity = (row[:, None] == col[None, :]).to(tl.float16)
-        gram = tl.dot(x, tl.permute(x, (1, 0))).to(tl.float16)
-        transform = tl.zeros((BLOCK, BLOCK), dtype=tl.float16)
+        x = x32 / (norm + 1.0e-7)
+        identity = (row[:, None] == col[None, :]).to(tl.float32)
+        gram = tl.dot(x, tl.permute(x, (1, 0)), input_precision="ieee")
+        transform = tl.zeros((BLOCK, BLOCK), dtype=tl.float32)
         for idx in tl.static_range(5):
             if idx == 2:
-                x = tl.dot(transform, x).to(tl.float16)
-                gram = tl.dot(x, tl.permute(x, (1, 0))).to(tl.float16)
+                x = tl.dot(transform, x, input_precision="ieee")
+                gram = tl.dot(x, tl.permute(x, (1, 0)), input_precision="ieee")
             a = COEFFICIENTS[idx][0]
             b = COEFFICIENTS[idx][1]
             c = COEFFICIENTS[idx][2]
-            gram_square = tl.dot(gram, gram).to(tl.float16)
-            poly = (b * gram.to(tl.float32) + c * gram_square.to(tl.float32)).to(tl.float16)
+            gram_square = tl.dot(gram, gram, input_precision="ieee")
+            poly = b * gram + c * gram_square
             if idx == 0 or idx == 2:
-                transform = (poly.to(tl.float32) + a * identity.to(tl.float32)).to(tl.float16)
+                transform = poly + a * identity
             else:
-                transform = (
-                    a * transform.to(tl.float32)
-                    + tl.dot(transform, poly)
-                ).to(tl.float16)
+                transform = a * transform + tl.dot(transform, poly, input_precision="ieee")
             if idx < 4 and idx + 1 != 2:
-                gram_poly = (a * gram.to(tl.float32) + tl.dot(gram, poly)).to(tl.float16)
-                gram = (a * gram_poly.to(tl.float32) + tl.dot(poly, gram_poly)).to(tl.float16)
-        orthogonal = tl.dot(transform, x).to(tl.float16).to(tl.float32)
+                gram_poly = a * gram + tl.dot(gram, poly, input_precision="ieee")
+                gram = a * gram_poly + tl.dot(poly, gram_poly, input_precision="ieee")
+        orthogonal = tl.dot(transform, x, input_precision="ieee")
         orthogonal = orthogonal * SCALE * DAMPING
         parameter_offsets = row[:, None] * parameter_s0 + col[None, :] * parameter_s1
         parameter = tl.load(parameter_ptr + parameter_offsets, mask=valid, other=0.0).to(tl.float32)
@@ -189,14 +192,13 @@ def _get_triton_kernels():
         col = tl.arange(0, BLOCK)
         offsets = row[:, None] * update_s0 + col[None, :] * update_s1
         valid = (row[:, None] < ROWS) & (col[None, :] < COLS)
-        x0 = tl.load(update_ptr + offsets, mask=valid, other=0.0).to(tl.bfloat16)
-        x32 = x0.to(tl.float32)
+        x32 = tl.load(update_ptr + offsets, mask=valid, other=0.0).to(tl.float32)
         norm = tl.sqrt(tl.sum(tl.sum(x32 * x32, axis=1), axis=0))
         denominator = tl.maximum(norm, 1.0e-7)
-        x = (x32 / denominator).to(tl.bfloat16)
+        x = x32 / denominator
         for idx in tl.static_range(10):
-            gram = tl.dot(x, tl.permute(x, (1, 0))).to(tl.bfloat16)
-            gram_square = tl.dot(gram, gram).to(tl.bfloat16)
+            gram = tl.dot(x, tl.permute(x, (1, 0)), input_precision="ieee")
+            gram_square = tl.dot(gram, gram, input_precision="ieee")
             if idx < 8:
                 a = 3.4445
                 b = -4.7750
@@ -205,11 +207,9 @@ def _get_triton_kernels():
                 a = 2.0
                 b = -1.5
                 c = 0.5
-            poly = (b * gram.to(tl.float32) + c * gram_square.to(tl.float32)).to(tl.bfloat16)
-            x = (a * x.to(tl.float32) + tl.dot(poly, x)).to(tl.bfloat16)
-        orthogonal = x.to(tl.float32)
-        orthogonal = (orthogonal * SCALE).to(tl.bfloat16).to(tl.float32)
-        orthogonal = (orthogonal * DAMPING).to(tl.bfloat16).to(tl.float32)
+            poly = b * gram + c * gram_square
+            x = a * x + tl.dot(poly, x, input_precision="ieee")
+        orthogonal = x * SCALE * DAMPING
         parameter_offsets = row[:, None] * parameter_s0 + col[None, :] * parameter_s1
         parameter = tl.load(parameter_ptr + parameter_offsets, mask=valid, other=0.0).to(tl.float32)
         updated = parameter - LR * orthogonal
@@ -292,12 +292,77 @@ def _get_triton_kernels():
             96, 96, BLOCK,
         )
 
+    @triton.jit
+    def hybridmuon_persistent_batch_update(
+        update0, update1, update2, update3, update4,
+        update5, update6, update7, update8, update9,
+        parameter0, parameter1, parameter2, parameter3, parameter4,
+        parameter5, parameter6, parameter7, parameter8, parameter9,
+        LR,
+        SCALE_RECT,
+        SCALE_SQUARE,
+        DAMPING0, DAMPING1, DAMPING2, DAMPING3, DAMPING4,
+        DAMPING5, DAMPING6, DAMPING7, DAMPING8, DAMPING9,
+        BLOCK: tl.constexpr,
+        COEFFICIENTS: tl.constexpr,
+    ):
+        matrix = tl.program_id(0)
+        if matrix < 6:
+            update_ptr = update0
+            parameter_ptr = parameter0
+            damping = DAMPING0
+            if matrix == 1:
+                update_ptr = update1
+                parameter_ptr = parameter1
+                damping = DAMPING1
+            elif matrix == 2:
+                update_ptr = update2
+                parameter_ptr = parameter2
+                damping = DAMPING2
+            elif matrix == 3:
+                update_ptr = update3
+                parameter_ptr = parameter3
+                damping = DAMPING3
+            elif matrix == 4:
+                update_ptr = update4
+                parameter_ptr = parameter4
+                damping = DAMPING4
+            elif matrix == 5:
+                update_ptr = update5
+                parameter_ptr = parameter5
+                damping = DAMPING5
+            gram_ns5_update(
+                update_ptr, parameter_ptr, 96, 1, 96, 1,
+                LR, SCALE_RECT, damping, 70, 96, BLOCK, COEFFICIENTS,
+            )
+        else:
+            update_ptr = update6
+            parameter_ptr = parameter6
+            damping = DAMPING6
+            if matrix == 7:
+                update_ptr = update7
+                parameter_ptr = parameter7
+                damping = DAMPING7
+            elif matrix == 8:
+                update_ptr = update8
+                parameter_ptr = parameter8
+                damping = DAMPING8
+            elif matrix == 9:
+                update_ptr = update9
+                parameter_ptr = parameter9
+                damping = DAMPING9
+            square_ns10_update(
+                update_ptr, parameter_ptr, 96, 1, 96, 1,
+                LR, SCALE_SQUARE, damping, 96, 96, BLOCK,
+            )
+
     return (
         triton,
         gram_ns5_update,
         square_ns10_update,
         gram_ns5_batch_update,
         square_ns10_batch_update,
+        hybridmuon_persistent_batch_update,
     )
 
 
@@ -336,7 +401,7 @@ def fused_hybridmuon_update_(
     scale = coefficient * math.sqrt(max(rows, cols)) if matrix_scale is None else float(matrix_scale)
     if not math.isfinite(scale):
         raise ValueError("matrix scale must be finite")
-    triton, gram_kernel, square_kernel, _, _ = _get_triton_kernels()
+    triton, gram_kernel, square_kernel, _, _, _ = _get_triton_kernels()
     block = triton.next_power_of_2(max(rows, cols))
     args = (
         nesterov_update,
@@ -374,7 +439,7 @@ def fused_hybridmuon_step_(
     damping: Optional[Sequence[float]] = None,
     matrix_scales: Optional[Sequence[float]] = None,
 ) -> None:
-    """Update ten direct matrix views in two shape-group device launches."""
+    """Update ten direct matrix views in one persistent device launch."""
     if len(parameters) != 10 or len(nesterov_updates) != 10:
         raise ValueError("DPA4C HybridMuon fused step expects six 70x96 and four 96x96 matrices")
     if damping is None:
@@ -410,27 +475,20 @@ def fused_hybridmuon_step_(
 
     contiguous = all(t.is_contiguous() for t in (*parameters, *nesterov_updates))
     scale_groups = (len(set(scales[:6])) == 1, len(set(scales[6:])) == 1)
-    if contiguous and all(scale_groups):
-        triton, _, _, gram_batch, square_batch = _get_triton_kernels()
-        gram_args = (
-            *nesterov_updates[:6],
-            *parameters[:6],
+    uniform_parameters = len({tensor.dtype for tensor in parameters}) == 1
+    if contiguous and all(scale_groups) and uniform_parameters:
+        triton, _, _, _, _, persistent_batch = _get_triton_kernels()
+        args = (
+            *nesterov_updates,
+            *parameters,
             float(learning_rate),
             scales[0],
-            *damping[:6],
+            scales[6],
+            *damping,
             128,
             _GRAM_COEFFICIENTS,
         )
-        square_args = (
-            *nesterov_updates[6:],
-            *parameters[6:],
-            float(learning_rate),
-            scales[6],
-            *damping[6:],
-            128,
-        )
-        gram_batch[(6,)](*gram_args, num_warps=4, num_stages=1, enable_fp_fusion=False)
-        square_batch[(4,)](*square_args, num_warps=4, num_stages=1, enable_fp_fusion=False)
+        persistent_batch[(10,)](*args, num_warps=4, num_stages=1, enable_fp_fusion=False)
         return
 
     for idx, (parameter, update, damp, scale) in enumerate(zip(parameters, nesterov_updates, damping, scales)):
