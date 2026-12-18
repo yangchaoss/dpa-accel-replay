@@ -13,11 +13,11 @@ committed.
 
 Set `CXX`, `MUSA_DEVICE_TOOLKIT`, `MUSA_RUNTIME_DIR`, `MUSA_RTC_INCLUDE`,
 `MUSA_DRIVER_INCLUDE`, `MUSA_DRIVER_LIBRARY_DIR`, and `R3_BUILD_DIR` to the
-target image's compiler, SDK, runtime and private build paths. Set `PR3_2_SRC`,
-`PR3_3_SRC`, and `PR3_4_SRC` to the three source checkout roots, then run:
+target image's compiler, SDK, runtime and private build paths. Set `PR3_1_SRC`
+through `PR3_4_SRC` to the four source checkout roots, then run:
 
 ```sh
-export PYTHONPATH="$PR3_2_SRC:$PR3_3_SRC:$PR3_4_SRC${PYTHONPATH:+:$PYTHONPATH}"
+export PYTHONPATH="$PR3_1_SRC:$PR3_2_SRC:$PR3_3_SRC:$PR3_4_SRC${PYTHONPATH:+:$PYTHONPATH}"
 LD_LIBRARY_PATH="$MUSA_RUNTIME_DIR:$MUSA_DRIVER_LIBRARY_DIR:${LD_LIBRARY_PATH:-}" \
   sh native/build_probe.sh
 LD_LIBRARY_PATH="$R3_BUILD_DIR/musa/lib:$MUSA_RUNTIME_DIR:$MUSA_DRIVER_LIBRARY_DIR:${LD_LIBRARY_PATH:-}" \
@@ -51,6 +51,8 @@ MUDNN `TernaryCall` route for FP64/broadcast inputs.
 
 For the evaluation graph path, `deepmd_musa_replay.engine.ShapeBucketGraphEngine`
 accepts a device, workspace options, edge-capacity buckets and LRU limits.
+It uses PR-3.1's `deepmd_musa_ext.runtime.workspace`; keep PR-3.1 on the path or
+install its runtime package.
 `run(fn, *args)` accepts 14 lower arguments: six tensors, including
 `idx: [2, E]`, `vec: [E, 3]`, and `mask: [E]`, then eight `None` values. It
 returns a tensor dictionary on replay, or `None` before caller inputs are
@@ -61,7 +63,8 @@ failure propagates without a second execution.
 ## Acceptance contract
 
 The independent CPU FP32/FP64 reference gate is maximum relative infinity error
-`<1e-5`. The H S5000 run measured `1.393 ms` for one 10-matrix update and
-`4.972 ms` for four graph-replayed updates (100 and 50 replays respectively);
-these timings are image- and graph-specific. `tests/musa_where_ternary_probe.py`
-checks the failing raw MUDNN case and safe forward/backward behavior.
+`<1e-5`. Wave 8 measured `1.393 ms` for one 10-matrix update and `4.972 ms` for
+four graph-replayed updates; the Wave 9 joint recompile measured `1.365 ms` and
+`4.982 ms` (100 and 50 replays respectively). Timings are image- and graph-
+specific. `tests/musa_where_ternary_probe.py` checks the failing raw MUDNN case
+and safe forward/backward behavior.
