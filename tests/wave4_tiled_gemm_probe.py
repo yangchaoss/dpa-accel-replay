@@ -72,6 +72,14 @@ def main():
         graph.replay()
     torch.musa.synchronize(device)
     latency_us = (time.perf_counter() - start) * 1.0e6 / repeats
+    start_event = torch.musa.Event(enable_timing=True)
+    end_event = torch.musa.Event(enable_timing=True)
+    start_event.record()
+    for _ in range(repeats):
+        graph.replay()
+    end_event.record()
+    end_event.synchronize()
+    event_us = start_event.elapsed_time(end_event) * 1000.0 / repeats
     metadata = getattr(compiled, "metadata", None)
     result = {
         "gpu": torch.musa.get_device_name(device),
@@ -82,6 +90,7 @@ def main():
         "registers": getattr(metadata, "n_regs", None),
         "max_relative_inf_error": rel,
         "graph_replay_us_per_gemm": latency_us,
+        "graph_event_us_per_gemm": event_us,
     }
     print("WAVE4_TILED_GEMM " + json.dumps(result), flush=True)
 
