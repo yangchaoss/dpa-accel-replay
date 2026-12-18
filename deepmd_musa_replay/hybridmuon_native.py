@@ -13,6 +13,7 @@ import torch
 
 _MATRIX_SHAPES = ((70, 96),) * 6 + ((96, 96),) * 4
 _VOID_P = ctypes.POINTER(ctypes.c_void_p)
+_VOID_ARRAY = ctypes.c_void_p * 10
 
 
 class NativeHybridMuonNS5:
@@ -106,8 +107,8 @@ class NativeHybridMuonNS5:
         with torch.musa.device(device):
             if not self._loaded:
                 self._load()
-            update_ptrs = _VOID_P(*(ctypes.c_void_p(t.data_ptr()) for t in updates))
-            parameter_ptrs = _VOID_P(*(ctypes.c_void_p(t.data_ptr()) for t in parameters))
+            update_ptrs = _VOID_ARRAY(*(ctypes.c_void_p(t.data_ptr()) for t in updates))
+            parameter_ptrs = _VOID_ARRAY(*(ctypes.c_void_p(t.data_ptr()) for t in parameters))
             status = self._bridge.r3_musa_launch_hybridmuon_ns5(
                 update_ptrs,
                 parameter_ptrs,
