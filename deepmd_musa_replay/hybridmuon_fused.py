@@ -126,7 +126,14 @@ def _get_triton_kernels():
 
     @triton.jit
     def _dot_fp32(a, b):
-        return tl.dot(a, b, input_precision="bf16x3")
+        a_hi = a.to(tl.float16)
+        b_hi = b.to(tl.float16)
+        a_lo = (a - a_hi.to(tl.float32)).to(tl.float16)
+        b_lo = (b - b_hi.to(tl.float32)).to(tl.float16)
+        result = tl.dot(a_hi, b_hi).to(tl.float32)
+        result += tl.dot(a_hi, b_lo).to(tl.float32)
+        result += tl.dot(a_lo, b_hi).to(tl.float32)
+        return result
 
     @triton.jit
     def gram_ns5_update(
