@@ -2,7 +2,7 @@
 """Bounded S5000 check for one-warp high-accuracy fused HybridMuon."""
 
 import json
-import time
+import os
 
 import torch
 import torch_musa  # noqa: F401
@@ -16,7 +16,8 @@ from deepmd_musa_replay.hybridmuon_fused import (
 
 def main():
     device = torch.device("musa:0")
-    triton, gram, square, _, _ = _get_triton_kernels()
+    warps = int(os.environ.get("WAVE4_WARPS", "1"))
+    _, gram, _, _, _ = _get_triton_kernels()
     torch.manual_seed(20261218)
     update_cpu = torch.randn((70, 96), dtype=torch.float32)
     update = update_cpu.to(device)
@@ -26,7 +27,7 @@ def main():
         70, 96, 128, _GRAM_COEFFICIENTS,
     )
     compiled = gram.warmup(
-        *args, grid=(1,), num_warps=1, num_stages=1,
+        *args, grid=(1,), num_warps=warps, num_stages=1,
         enable_fp_fusion=False,
     )
     metadata = getattr(compiled, "metadata", None)
@@ -34,7 +35,7 @@ def main():
     result = {
         "gpu": torch.musa.get_device_name(device),
         "shape": [70, 96],
-        "num_warps": 1,
+        "num_warps": warps,
         "shared_bytes": shared,
     }
     if shared is not None and shared > 65536:
@@ -42,14 +43,14 @@ def main():
         print("WAVE4_WARP_PROBE " + json.dumps(result), flush=True)
         return
 
-    gram[(1,)](*args, num_warps=1, num_stages=1, enable_fp_fusion=False)
+    gram[(1,)](*args, num_warps=warps, num_stages=1, enable_fp_fusion=False)
     torch.musa.synchronize(device)
     reference = reference_hybridmuon_orthogonalize_fp64(update_cpu)
     relative_error = float((parameter.cpu().double() + reference).abs().max() /
                            reference.abs().max().clamp_min(1.0e-30))
     graph = torch.musa.MUSAGraph()
     with torch.no_grad(), torch.musa.graph(graph):
-        gram[(1,)](*args, num_warps=1, num_stages=1, enable_fp_fusion=False)
+        gram[(1,)](*args, num_warps=warps, num_stages=1, enable_fp_fusion=False)
     torch.musa.synchronize(device)
     start_event = torch.musa.Event(enable_timing=True)
     end_event = torch.musa.Event(enable_timing=True)
