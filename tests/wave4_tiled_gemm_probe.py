@@ -2,6 +2,7 @@
 """Check small-tile FP32 MUSA GEMM resource use and graph replay latency."""
 
 import json
+import os
 import time
 
 import torch
@@ -48,12 +49,13 @@ def main():
     a = a_cpu.to(device)
     b = b_cpu.to(device)
     c = torch.empty((m, n), dtype=torch.float32, device=device)
-    grid = (triton.cdiv(m, 32), triton.cdiv(n, 32))
+    tile = int(os.environ.get("WAVE4_TILE", "64"))
+    grid = (triton.cdiv(m, tile), triton.cdiv(n, tile))
     compiled = gemm_tile_fp32.warmup(
-        a, b, c, m, n, k, 32, 32, 32,
+        a, b, c, m, n, k, tile, tile, 32,
         grid=grid, num_warps=4, num_stages=1,
     )
-    gemm_tile_fp32[grid](a, b, c, m, n, k, 32, 32, 32,
+    gemm_tile_fp32[grid](a, b, c, m, n, k, tile, tile, 32,
                          num_warps=4, num_stages=1)
     torch.musa.synchronize(device)
     reference = a_cpu.double() @ b_cpu.double()
@@ -63,7 +65,7 @@ def main():
 
     graph = torch.musa.MUSAGraph()
     with torch.musa.graph(graph):
-        gemm_tile_fp32[grid](a, b, c, m, n, k, 32, 32, 32,
+        gemm_tile_fp32[grid](a, b, c, m, n, k, tile, tile, 32,
                              num_warps=4, num_stages=1)
     torch.musa.synchronize(device)
     repeats = 1000
@@ -84,7 +86,7 @@ def main():
     result = {
         "gpu": torch.musa.get_device_name(device),
         "shape": [m, n, k],
-        "tile": [32, 32, 32],
+        "tile": [tile, tile, 32],
         "input_precision": "ieee_fp32",
         "shared_bytes": getattr(metadata, "shared", None),
         "registers": getattr(metadata, "n_regs", None),
