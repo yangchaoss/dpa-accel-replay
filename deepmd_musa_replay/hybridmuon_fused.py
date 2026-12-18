@@ -506,7 +506,7 @@ def fused_hybridmuon_step_(
             128,
             _GRAM_COEFFICIENTS,
         )
-        persistent_batch[(10,)](*args, num_warps=4, num_stages=1, enable_fp_fusion=False)
+        persistent_batch[(10,)](*args, num_warps=8, num_stages=1, enable_fp_fusion=False)
         return
 
     for idx, (parameter, update, damp, scale) in enumerate(zip(parameters, nesterov_updates, damping, scales)):
