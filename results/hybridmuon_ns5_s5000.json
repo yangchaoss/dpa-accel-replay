@@ -6,8 +6,8 @@
   "max_relative_inf_error_vs_cpu_fp32": 4.288844421327667e-06,
   "max_relative_inf_error_vs_cpu_fp64": 2.4481063956517685e-06,
   "mubin_bytes": 36560,
-  "musagraph_four_steps_ms": 4.986224670410156,
-  "musagraph_single_step_ms": 1.3580686950683594,
+  "musagraph_four_steps_ms": 4.9724072265625,
+  "musagraph_single_step_ms": 1.3932650756835938,
   "shapes": {
     "70x96": 6,
     "96x96": 4
