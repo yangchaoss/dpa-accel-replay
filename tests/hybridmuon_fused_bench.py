@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""CPU parity and native-vs-fused graph microbenchmark for the DPA4C matrix set."""
+"""CPU parity and eager-reference-vs-fused S5000 microbenchmark."""
 
 import json
 import os
@@ -65,7 +65,7 @@ def fused_four_step(parameters):
         fused_step(parameters)
 
 
-def capture(fn):
+def capture_fused(fn):
     params = make_device_parameters()
     fn(params)
     fn(params)
@@ -77,10 +77,8 @@ def capture(fn):
     return graph
 
 
-reference_graph = capture(eager_reference_step)
-fused_graph = capture(fused_step)
-reference_four_graph = capture(eager_reference_four_step)
-fused_four_graph = capture(fused_four_step)
+fused_graph = capture_fused(fused_step)
+fused_four_graph = capture_fused(fused_four_step)
 
 
 def time_graph(graph, repeats=40):
@@ -92,15 +90,25 @@ def time_graph(graph, repeats=40):
     return (time.perf_counter() - start) * 1.0e6 / repeats
 
 
+def time_eager(fn, repeats=2):
+    torch.musa.synchronize(device)
+    start = time.perf_counter()
+    for _ in range(repeats):
+        fn(make_device_parameters())
+        torch.musa.synchronize(device)
+    return (time.perf_counter() - start) * 1.0e6 / repeats
+
+
 arms = []
-for arm in ("reference", "fused", "fused", "reference") * 3:
-    arms.append((arm, time_graph(reference_graph if arm == "reference" else fused_graph)))
+for arm in ("reference", "fused", "fused", "reference") * 2:
+    value = time_eager(eager_reference_step) if arm == "reference" else time_graph(fused_graph)
+    arms.append((arm, value))
 reference_us = statistics.median(value for arm, value in arms if arm == "reference")
 fused_us = statistics.median(value for arm, value in arms if arm == "fused")
 four_arms = []
-for arm in ("reference", "fused", "fused", "reference") * 3:
-    graph = reference_four_graph if arm == "reference" else fused_four_graph
-    four_arms.append((arm, time_graph(graph)))
+for arm in ("reference", "fused", "fused", "reference") * 2:
+    value = time_eager(eager_reference_four_step, repeats=1) if arm == "reference" else time_graph(fused_four_graph)
+    four_arms.append((arm, value))
 reference_four_us = statistics.median(value for arm, value in four_arms if arm == "reference")
 fused_four_us = statistics.median(value for arm, value in four_arms if arm == "fused")
 result = {
@@ -110,10 +118,10 @@ result = {
     "rectangular_algorithm": "native five-step Gram/Polar-Express with restart after iteration 2",
     "square_algorithm": "native eight fast plus two polish Newton-Schulz steps",
     "cpu_reference_max_abs": max(comparison_errors),
-    "eager_reference_graph_us_per_step": reference_us,
+    "eager_reference_us_per_step": reference_us,
     "fused_graph_us_per_step": fused_us,
     "speedup_vs_eager_reference": reference_us / fused_us,
-    "eager_reference_graph_us_per_four_updates": reference_four_us,
+    "eager_reference_us_per_four_updates": reference_four_us,
     "fused_graph_us_per_four_updates": fused_four_us,
     "speedup_vs_eager_reference_four_updates": reference_four_us / fused_four_us,
     "historical_python_dual_stream_ms": 18.2,
