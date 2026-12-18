@@ -270,9 +270,15 @@ def fused_hybridmuon_update_(
         block,
     )
     if rows == cols:
-        square_kernel[(1,)](*args, num_warps=8, enable_fp_fusion=False)
+        square_kernel[(1,)](*args, num_warps=8, num_stages=1, enable_fp_fusion=False)
     else:
-        gram_kernel[(1,)](*args, _GRAM_COEFFICIENTS, num_warps=8, enable_fp_fusion=False)
+        gram_kernel[(1,)](
+            *args,
+            _GRAM_COEFFICIENTS,
+            num_warps=8,
+            num_stages=1,
+            enable_fp_fusion=False,
+        )
 
 
 @torch.no_grad()
