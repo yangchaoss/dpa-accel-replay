@@ -10,13 +10,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import torch
 import torch_musa  # noqa: F401
 
-from deepmd_musa_replay.hybridmuon_fused import fused_hybridmuon_update_
+from deepmd_musa_replay.hybridmuon_fused import fused_hybridmuon_step_
 
 
 device = torch.device(os.environ.get("MUSA_DEVICE", "musa:0"))
-for shape in ((70, 96), (96, 96)):
-    parameter = torch.zeros(shape, dtype=torch.float32, device=device)
-    update = torch.randn(shape, dtype=torch.float32, device=device)
-    fused_hybridmuon_update_(parameter, update, learning_rate=0.0, matrix_scale=1.0)
+shapes = [(70, 96)] * 6 + [(96, 96)] * 4
+parameters = [torch.zeros(shape, dtype=torch.float32, device=device) for shape in shapes]
+updates = [torch.randn(shape, dtype=torch.float32, device=device) for shape in shapes]
+fused_hybridmuon_step_(parameters, updates, learning_rate=0.0, matrix_scales=[1.0] * 10)
 torch.musa.synchronize(device)
 print("HYBRIDMUON_KERNEL_COMPILE PASS", device, flush=True)

@@ -42,11 +42,12 @@ keys, pre-replay fallback and no retry after replay starts.
 `hybridmuon_fused.py` adds actual Triton device kernels for the DPA4C matrix
 group: six 70x96 Gram/Polar-Express updates (five steps with the native restart)
 and four 96x96 BF16 Newton-Schulz updates (eight fast plus two polish steps).
-Each matrix is read from its original update and parameter storage, and one
-kernel computes its orthogonalized update, scaling, damping and in-place
-parameter update. The ten-matrix wrapper launches ten kernels and performs no
-payload clone or pack. The Nesterov updates and any Magma damping are inputs to
-this primitive; their producer and the seven Adam updates remain caller-owned.
+Each matrix is read from its original update and parameter storage. One Triton
+program computes its orthogonalized update, scaling, damping and in-place
+parameter update; the ten-matrix wrapper groups the six rectangular and four
+square programs into two device launches. It performs no payload clone or pack.
+The Nesterov updates and any Magma damping are inputs to this primitive; their
+producer and the seven Adam updates remain caller-owned.
 
 CPU numerical tests compare the independent reference formulas against the
 native recurrence for all ten shapes. On a S5000 image with `torch_musa` and its

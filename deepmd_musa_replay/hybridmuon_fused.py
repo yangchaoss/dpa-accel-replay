@@ -215,7 +215,90 @@ def _get_triton_kernels():
         updated = parameter - LR * orthogonal
         tl.store(parameter_ptr + parameter_offsets, updated, mask=valid)
 
-    return triton, gram_ns5_update, square_ns10_update
+    @triton.jit
+    def gram_ns5_batch_update(
+        update0, update1, update2, update3, update4, update5,
+        parameter0, parameter1, parameter2, parameter3, parameter4, parameter5,
+        LR: tl.constexpr,
+        SCALE: tl.constexpr,
+        DAMPING0: tl.constexpr,
+        DAMPING1: tl.constexpr,
+        DAMPING2: tl.constexpr,
+        DAMPING3: tl.constexpr,
+        DAMPING4: tl.constexpr,
+        DAMPING5: tl.constexpr,
+        BLOCK: tl.constexpr,
+        COEFFICIENTS: tl.constexpr,
+    ):
+        matrix = tl.program_id(0)
+        update_ptr = update0
+        parameter_ptr = parameter0
+        damping = DAMPING0
+        if matrix == 1:
+            update_ptr = update1
+            parameter_ptr = parameter1
+            damping = DAMPING1
+        elif matrix == 2:
+            update_ptr = update2
+            parameter_ptr = parameter2
+            damping = DAMPING2
+        elif matrix == 3:
+            update_ptr = update3
+            parameter_ptr = parameter3
+            damping = DAMPING3
+        elif matrix == 4:
+            update_ptr = update4
+            parameter_ptr = parameter4
+            damping = DAMPING4
+        elif matrix == 5:
+            update_ptr = update5
+            parameter_ptr = parameter5
+            damping = DAMPING5
+        gram_ns5_update(
+            update_ptr, parameter_ptr, 96, 1, 96, 1, LR, SCALE, damping,
+            70, 96, BLOCK, COEFFICIENTS,
+        )
+
+    @triton.jit
+    def square_ns10_batch_update(
+        update0, update1, update2, update3,
+        parameter0, parameter1, parameter2, parameter3,
+        LR: tl.constexpr,
+        SCALE: tl.constexpr,
+        DAMPING0: tl.constexpr,
+        DAMPING1: tl.constexpr,
+        DAMPING2: tl.constexpr,
+        DAMPING3: tl.constexpr,
+        BLOCK: tl.constexpr,
+    ):
+        matrix = tl.program_id(0)
+        update_ptr = update0
+        parameter_ptr = parameter0
+        damping = DAMPING0
+        if matrix == 1:
+            update_ptr = update1
+            parameter_ptr = parameter1
+            damping = DAMPING1
+        elif matrix == 2:
+            update_ptr = update2
+            parameter_ptr = parameter2
+            damping = DAMPING2
+        elif matrix == 3:
+            update_ptr = update3
+            parameter_ptr = parameter3
+            damping = DAMPING3
+        square_ns10_update(
+            update_ptr, parameter_ptr, 96, 1, 96, 1, LR, SCALE, damping,
+            96, 96, BLOCK,
+        )
+
+    return (
+        triton,
+        gram_ns5_update,
+        square_ns10_update,
+        gram_ns5_batch_update,
+        square_ns10_batch_update,
+    )
 
 
 @torch.no_grad()
@@ -253,7 +336,7 @@ def fused_hybridmuon_update_(
     scale = coefficient * math.sqrt(max(rows, cols)) if matrix_scale is None else float(matrix_scale)
     if not math.isfinite(scale):
         raise ValueError("matrix scale must be finite")
-    triton, gram_kernel, square_kernel = _get_triton_kernels()
+    triton, gram_kernel, square_kernel, _, _ = _get_triton_kernels()
     block = triton.next_power_of_2(max(rows, cols))
     args = (
         nesterov_update,
@@ -291,7 +374,7 @@ def fused_hybridmuon_step_(
     damping: Optional[Sequence[float]] = None,
     matrix_scales: Optional[Sequence[float]] = None,
 ) -> None:
-    """Launch one fused device kernel for each of the ten direct matrix views."""
+    """Update ten direct matrix views in two shape-group device launches."""
     if len(parameters) != 10 or len(nesterov_updates) != 10:
         raise ValueError("DPA4C HybridMuon fused step expects six 70x96 and four 96x96 matrices")
     if damping is None:
@@ -303,12 +386,59 @@ def fused_hybridmuon_step_(
     expected = [(70, 96)] * 6 + [(96, 96)] * 4
     if [tuple(t.shape) for t in parameters] != expected:
         raise ValueError("matrix order must be six 70x96 followed by four 96x96 tensors")
-    for idx, (parameter, update, damp) in enumerate(zip(parameters, nesterov_updates, damping)):
+    if not math.isfinite(learning_rate) or not math.isfinite(coefficient):
+        raise ValueError("learning rate and coefficient must be finite")
+    scales = [
+        coefficient * math.sqrt(96) if matrix_scales is None else float(value)
+        for value in ([None] * 10 if matrix_scales is None else matrix_scales)
+    ]
+    damping = [float(value) for value in damping]
+    device = parameters[0].device
+    if any(t.device != device for t in (*parameters, *nesterov_updates)):
+        raise ValueError("all HybridMuon tensors must share one MUSA device")
+    for parameter, update, damp, scale in zip(parameters, nesterov_updates, damping, scales):
+        if parameter.shape != update.shape or parameter.ndim != 2:
+            raise ValueError("parameter and Nesterov update shapes must match")
+        if parameter.device.type != "musa" or update.device != parameter.device:
+            raise RuntimeError("the fused HybridMuon kernel requires same-device MUSA tensors")
+        if update.dtype != torch.float32 or not parameter.is_floating_point():
+            raise ValueError("the fused HybridMuon kernel expects FP32 Nesterov updates")
+        if not math.isfinite(damp) or damp < 0 or not math.isfinite(scale):
+            raise ValueError("damping and matrix scale must be finite; damping must be nonnegative")
+        if parameter.untyped_storage()._cdata == update.untyped_storage()._cdata:
+            raise ValueError("parameter and Nesterov update must not alias storage")
+
+    contiguous = all(t.is_contiguous() for t in (*parameters, *nesterov_updates))
+    scale_groups = (len(set(scales[:6])) == 1, len(set(scales[6:])) == 1)
+    if contiguous and all(scale_groups):
+        triton, _, _, gram_batch, square_batch = _get_triton_kernels()
+        gram_args = (
+            *nesterov_updates[:6],
+            *parameters[:6],
+            float(learning_rate),
+            scales[0],
+            *damping[:6],
+            128,
+            _GRAM_COEFFICIENTS,
+        )
+        square_args = (
+            *nesterov_updates[6:],
+            *parameters[6:],
+            float(learning_rate),
+            scales[6],
+            *damping[6:],
+            128,
+        )
+        gram_batch[(6,)](*gram_args, num_warps=4, num_stages=1, enable_fp_fusion=False)
+        square_batch[(4,)](*square_args, num_warps=4, num_stages=1, enable_fp_fusion=False)
+        return
+
+    for idx, (parameter, update, damp, scale) in enumerate(zip(parameters, nesterov_updates, damping, scales)):
         fused_hybridmuon_update_(
             parameter,
             update,
             learning_rate=learning_rate,
-            matrix_scale=None if matrix_scales is None else float(matrix_scales[idx]),
-            damping=float(damp),
+            matrix_scale=scale,
+            damping=damp,
             coefficient=coefficient,
         )
