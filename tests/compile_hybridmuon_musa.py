@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Compile the single-launch FP32 batch kernel on the selected card."""
+"""Compile the two shape-group FP32 batch kernels on the selected card."""
 
 import os
 import sys
@@ -19,4 +19,4 @@ parameters = [torch.zeros(shape, dtype=torch.float32, device=device) for shape i
 updates = [torch.randn(shape, dtype=torch.float32, device=device) for shape in shapes]
 fused_hybridmuon_step_(parameters, updates, learning_rate=0.0, matrix_scales=[1.0] * 10)
 torch.musa.synchronize(device)
-print("HYBRIDMUON_FP32_SINGLE_LAUNCH_COMPILE PASS", device, flush=True)
+print("HYBRIDMUON_FP32_BATCH_COMPILE PASS", device, flush=True)

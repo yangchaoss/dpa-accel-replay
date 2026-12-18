@@ -136,7 +136,7 @@ result = {
     "historical_ratio_scope_note": "historical values use earlier synthetic callbacks; use eager_reference/fused four-update fields for the same-workload ratio",
     "arms": arms,
     "four_update_arms": four_arms,
-    "fused_launches_per_step": 1,
+    "fused_launches_per_step": 2,
     "payload_clone_count": 0,
     "payload_pack_count": 0,
 }
