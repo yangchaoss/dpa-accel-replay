@@ -125,6 +125,17 @@ def _get_triton_kernels():
     import triton.language as tl
 
     @triton.jit
+    def _dot_fp32(a, b):
+        a_hi = a.to(tl.float16)
+        b_hi = b.to(tl.float16)
+        a_lo = (a - a_hi.to(tl.float32)).to(tl.float16)
+        b_lo = (b - b_hi.to(tl.float32)).to(tl.float16)
+        high = tl.dot(a_hi, b_hi).to(tl.float32)
+        cross_left = tl.dot(a_hi, b_lo).to(tl.float32)
+        cross_right = tl.dot(a_lo, b_hi).to(tl.float32)
+        return high + cross_left + cross_right
+
+    @triton.jit
     def gram_ns5_update(
         update_ptr,
         parameter_ptr,
@@ -148,12 +159,12 @@ def _get_triton_kernels():
         norm = tl.sqrt(tl.sum(tl.sum(x32 * x32, axis=1), axis=0))
         x = x32 / (norm + 1.0e-7)
         identity = (row[:, None] == col[None, :]).to(tl.float32)
-        gram = tl.dot(x, tl.permute(x, (1, 0)), input_precision="ieee")
+        gram = _dot_fp32(x, tl.permute(x, (1, 0)))
         transform = tl.zeros((BLOCK, BLOCK), dtype=tl.float32)
         for idx in range(5):
             if idx == 2:
-                x = tl.dot(transform, x, input_precision="ieee")
-                gram = tl.dot(x, tl.permute(x, (1, 0)), input_precision="ieee")
+                x = _dot_fp32(transform, x)
+                gram = _dot_fp32(x, tl.permute(x, (1, 0)))
             if idx == 0:
                 a, b, c = COEFFICIENTS[0]
             elif idx == 1:
@@ -164,16 +175,16 @@ def _get_triton_kernels():
                 a, b, c = COEFFICIENTS[3]
             else:
                 a, b, c = COEFFICIENTS[4]
-            gram_square = tl.dot(gram, gram, input_precision="ieee")
+            gram_square = _dot_fp32(gram, gram)
             poly = b * gram + c * gram_square
             if idx == 0 or idx == 2:
                 transform = poly + a * identity
             else:
-                transform = a * transform + tl.dot(transform, poly, input_precision="ieee")
+                transform = a * transform + _dot_fp32(transform, poly)
             if idx < 4 and idx + 1 != 2:
-                gram_poly = a * gram + tl.dot(gram, poly, input_precision="ieee")
-                gram = a * gram_poly + tl.dot(poly, gram_poly, input_precision="ieee")
-        orthogonal = tl.dot(transform, x, input_precision="ieee")
+                gram_poly = a * gram + _dot_fp32(gram, poly)
+                gram = a * gram_poly + _dot_fp32(poly, gram_poly)
+        orthogonal = _dot_fp32(transform, x)
         orthogonal = orthogonal * SCALE * DAMPING
         parameter_offsets = row[:, None] * parameter_s0 + col[None, :] * parameter_s1
         parameter = tl.load(parameter_ptr + parameter_offsets, mask=valid, other=0.0).to(tl.float32)
@@ -204,8 +215,8 @@ def _get_triton_kernels():
         denominator = tl.maximum(norm, 1.0e-7)
         x = x32 / denominator
         for idx in range(10):
-            gram = tl.dot(x, tl.permute(x, (1, 0)), input_precision="ieee")
-            gram_square = tl.dot(gram, gram, input_precision="ieee")
+            gram = _dot_fp32(x, tl.permute(x, (1, 0)))
+            gram_square = _dot_fp32(gram, gram)
             if idx < 8:
                 a = 3.4445
                 b = -4.7750
@@ -215,7 +226,7 @@ def _get_triton_kernels():
                 b = -1.5
                 c = 0.5
             poly = b * gram + c * gram_square
-            x = a * x + tl.dot(poly, x, input_precision="ieee")
+            x = a * x + _dot_fp32(poly, x)
         orthogonal = x * SCALE * DAMPING
         parameter_offsets = row[:, None] * parameter_s0 + col[None, :] * parameter_s1
         parameter = tl.load(parameter_ptr + parameter_offsets, mask=valid, other=0.0).to(tl.float32)
