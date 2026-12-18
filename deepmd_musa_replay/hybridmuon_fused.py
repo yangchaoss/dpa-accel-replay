@@ -440,8 +440,8 @@ def fused_hybridmuon_step_(
             *nesterov_updates[6:], *parameters[6:], float(learning_rate),
             scales[6], *damping[6:], 128,
         )
-        gram_batch[(6,)](*gram_args, num_warps=4, num_stages=1, enable_fp_fusion=False)
-        square_batch[(4,)](*square_args, num_warps=4, num_stages=1, enable_fp_fusion=False)
+        gram_batch[(6,)](*gram_args, num_warps=8, num_stages=1, enable_fp_fusion=False)
+        square_batch[(4,)](*square_args, num_warps=8, num_stages=1, enable_fp_fusion=False)
         return
 
     for idx, (parameter, update, damp, scale) in enumerate(zip(parameters, nesterov_updates, damping, scales)):
