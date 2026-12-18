@@ -4,12 +4,13 @@
 from __future__ import annotations
 
 import argparse
-import ctypes
 import json
 import math
 from pathlib import Path
 
 import torch
+
+from deepmd_musa_replay.hybridmuon_native import NativeHybridMuonNS5
 
 
 SHAPES = [(70, 96)] * 6 + [(96, 96)] * 4
@@ -31,52 +32,6 @@ def relative_inf(actual: torch.Tensor, reference: torch.Tensor) -> float:
     numerator = (actual.double() - reference.double()).abs().max()
     denominator = reference.double().abs().max().clamp_min(1.0e-30)
     return float(numerator / denominator)
-
-
-def current_stream_handle() -> ctypes.c_void_p:
-    stream = torch.musa.current_stream()
-    handle = getattr(stream, "musa_stream", None)
-    if callable(handle):
-        handle = handle()
-    if handle is None:
-        handle = getattr(stream, "stream", None)
-    if handle is None:
-        raise RuntimeError(f"cannot read MUSA stream handle from {type(stream)!r}")
-    if hasattr(handle, "value"):
-        handle = handle.value
-    return ctypes.c_void_p(int(handle))
-
-
-def bind_bridge(path: Path):
-    bridge = ctypes.CDLL(str(path))
-    bridge.r3_musa_load_hybrid_module.argtypes = [ctypes.c_char_p]
-    bridge.r3_musa_load_hybrid_module.restype = ctypes.c_int
-    bridge.r3_musa_launch_hybridmuon_ns5.argtypes = [
-        ctypes.POINTER(ctypes.c_void_p),
-        ctypes.POINTER(ctypes.c_void_p),
-        ctypes.c_float,
-        ctypes.c_void_p,
-    ]
-    bridge.r3_musa_launch_hybridmuon_ns5.restype = ctypes.c_int
-    bridge.r3_musa_unload_module.restype = ctypes.c_int
-    return bridge
-
-
-def launch(bridge, updates, parameters, learning_rate: float) -> None:
-    update_ptrs = (ctypes.c_void_p * 10)(
-        *(ctypes.c_void_p(t.data_ptr()) for t in updates)
-    )
-    parameter_ptrs = (ctypes.c_void_p * 10)(
-        *(ctypes.c_void_p(t.data_ptr()) for t in parameters)
-    )
-    status = bridge.r3_musa_launch_hybridmuon_ns5(
-        update_ptrs,
-        parameter_ptrs,
-        ctypes.c_float(learning_rate),
-        current_stream_handle(),
-    )
-    if status:
-        raise RuntimeError(f"muLaunchKernel(HybridMuon NS5) failed: {status}")
 
 
 def graph_latency(graph, iterations: int, device) -> float:
@@ -136,16 +91,10 @@ def main() -> None:
     updates_cpu = [torch.randn(shape, dtype=torch.float32) for shape in SHAPES]
     updates = [tensor.to(device) for tensor in updates_cpu]
     parameters = [torch.zeros(shape, dtype=torch.float32, device=device) for shape in SHAPES]
-    bridge = bind_bridge(args.build_dir / "libmusa_driver_bridge.so")
-    status = bridge.r3_musa_load_hybrid_module(
-        str(args.build_dir / "hybridmuon_ns5.mubin").encode()
-    )
-    if status:
-        raise RuntimeError(f"muModuleLoad/muModuleGetFunction failed: {status}")
-
+    native_hybridmuon = NativeHybridMuonNS5(args.build_dir)
     learning_rate = 3.0e-4
     scale = 0.18 * math.sqrt(96.0)
-    launch(bridge, updates, parameters, learning_rate)
+    native_hybridmuon.apply_(updates, parameters, learning_rate=learning_rate)
     torch.musa.synchronize(device)
 
     fp32_errors = []
@@ -162,7 +111,7 @@ def main() -> None:
     ]
     single_graph = torch.musa.MUSAGraph()
     with torch.no_grad(), torch.musa.graph(single_graph):
-        launch(bridge, updates, one_step_parameters, learning_rate)
+        native_hybridmuon.apply_(updates, one_step_parameters, learning_rate=learning_rate)
     torch.musa.synchronize(device)
     for _ in range(10):
         single_graph.replay()
@@ -175,16 +124,16 @@ def main() -> None:
     four_step_graph = torch.musa.MUSAGraph()
     with torch.no_grad(), torch.musa.graph(four_step_graph):
         for _ in range(4):
-            launch(bridge, updates, four_step_parameters, learning_rate)
+            native_hybridmuon.apply_(
+                updates, four_step_parameters, learning_rate=learning_rate
+            )
     torch.musa.synchronize(device)
     for _ in range(5):
         four_step_graph.replay()
     torch.musa.synchronize(device)
     four_step_ms = graph_latency(four_step_graph, args.four_step_iterations, device)
 
-    unload_status = bridge.r3_musa_unload_module()
-    if unload_status:
-        raise RuntimeError(f"muModuleUnload failed: {unload_status}")
+    native_hybridmuon.close()
     result = {
         "gpu": torch.musa.get_device_name(device),
         "algorithm": "FP32 Gram + 5-step Newton-Schulz",

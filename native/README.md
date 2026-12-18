@@ -12,9 +12,9 @@ Set `CXX`, `MUSA_DEVICE_TOOLKIT`, `MUSA_RUNTIME_DIR`, `MUSA_RTC_INCLUDE`,
 installed image. The script assembles a private `musa/` toolkit root, including
 the MTRTC wrapper header, without writing to the image. Run
 `sh native/build_probe.sh`, then use
-`python3 tests/mtrtc_chain_probe.py --build-dir "$R3_BUILD_DIR"` to validate
+`PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}" python3 tests/mtrtc_chain_probe.py --build-dir "$R3_BUILD_DIR"` to validate
 the MTRTC loading chain and
-`python3 tests/hybridmuon_ns5_bench.py --build-dir "$R3_BUILD_DIR"` to check
+`PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}" python3 tests/hybridmuon_ns5_bench.py --build-dir "$R3_BUILD_DIR"` to check
 the fused optimizer against CPU FP32/FP64 references and measure MUSAGraph.
 
 The build is private: the script writes compiler and kernel artifacts only to

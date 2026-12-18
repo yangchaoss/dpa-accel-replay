@@ -64,3 +64,7 @@ note; the reference-versus-fused ratio uses matching in-process work.
 Run the CPU-only matrix tests with `python3 -m pytest -q tests/test_hybridmuon_fused.py`.
 
 Run tests/lifecycle.py with the runtime and replay wheels. The tests/periodic.py comparison needs the image's geometry helpers and FP64 operator on PYTHONPATH. It measures evaluations on device-resident inputs. Host conversion, stochastic training, the input pipeline and optimizer updates fall outside this measurement.
+
+For the native MTRTC FP32 NS5 kernel, its direct R2 import API, tensor contract,
+private build procedure and H S5000 acceptance values, see
+[`R2_INTEGRATION.md`](R2_INTEGRATION.md).
