@@ -3,40 +3,18 @@
   "block_threads": 256,
   "four_step_iterations": 50,
   "gpu": "MTT S5000",
-  "max_relative_inf_error_vs_cpu_fp32": 4.415756608117861e-06,
-  "max_relative_inf_error_vs_cpu_fp64": 2.369887640047328e-06,
-  "mubin_bytes": 31768,
-  "musagraph_four_steps_ms": 5.238873291015625,
-  "musagraph_single_step_ms": 1.4576971435546875,
-  "per_matrix_relative_inf_error_vs_cpu_fp32": [
-    2.44706908010758e-06,
-    4.415756608117861e-06,
-    2.533089625195754e-06,
-    2.7053608503057366e-06,
-    2.412284128473788e-06,
-    3.1492373692268958e-06,
-    2.9677757348720366e-06,
-    3.283284854264425e-06,
-    2.383385336698393e-06,
-    2.943324602871928e-06
-  ],
-  "per_matrix_relative_inf_error_vs_cpu_fp64": [
-    2.016777493112209e-06,
-    2.3199738318671126e-06,
-    2.369887640047328e-06,
-    2.0048618974928955e-06,
-    1.6627810555098179e-06,
-    2.246008556089708e-06,
-    2.182226810410753e-06,
-    2.2262073359051796e-06,
-    2.076155898418591e-06,
-    2.2126642763074946e-06
-  ],
+  "max_relative_inf_error_vs_cpu_fp32": 4.288844421327667e-06,
+  "max_relative_inf_error_vs_cpu_fp64": 2.4481063956517685e-06,
+  "mubin_bytes": 36560,
+  "musagraph_four_steps_ms": 4.986224670410156,
+  "musagraph_single_step_ms": 1.3580686950683594,
   "shapes": {
     "70x96": 6,
     "96x96": 4
   },
   "single_step_iterations": 100,
-  "static_shared_bytes_per_block": 74752,
-  "tile": "16x16 threads, 6x6 values/thread"
+  "static_shared_bytes_per_block": 77824,
+  "tile": "16x16 threads, 6x6 values/thread",
+  "unroll_factor": 2,
+  "vectorized_global_access": "float4 load and store"
 }

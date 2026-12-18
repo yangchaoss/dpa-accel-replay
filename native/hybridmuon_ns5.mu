@@ -23,19 +23,30 @@ extern "C" __global__ void r3_hybridmuon_ns5(
 
     const int rows = matrix < 6 ? 70 : 96;
     const int elements = rows * 96;
+    const int vector_elements = elements / 4;
     const int tid = TID_X;
     const int tx = tid & 15;
     const int ty = tid >> 4;
 
-    __shared__ float s_a[96 * 96];
-    __shared__ float s_b[96 * 96];
+    __shared__ float s_a[96 * 100];
+    __shared__ float s_b[96 * 100];
     __shared__ float norm_partials[256];
 
     float local_sum = 0.0f;
-    for (int index = tid; index < elements; index += 256) {
-        const float value = update[index];
-        s_a[index] = value;
-        local_sum += value * value;
+    const float4* update_vec4 = reinterpret_cast<const float4*>(update);
+    for (int vector_index = tid; vector_index < vector_elements; vector_index += 256) {
+        const float4 value = update_vec4[vector_index];
+        const int index = vector_index * 4;
+        const int row = index / 96;
+        const int col = index - row * 96;
+        s_a[row * 100 + col] = value.x;
+        s_a[row * 100 + col + 1] = value.y;
+        s_a[row * 100 + col + 2] = value.z;
+        s_a[row * 100 + col + 3] = value.w;
+        local_sum = __builtin_fmaf(value.x, value.x, local_sum);
+        local_sum = __builtin_fmaf(value.y, value.y, local_sum);
+        local_sum = __builtin_fmaf(value.z, value.z, local_sum);
+        local_sum = __builtin_fmaf(value.w, value.w, local_sum);
     }
     norm_partials[tid] = local_sum;
     __syncthreads();
@@ -48,7 +59,9 @@ extern "C" __global__ void r3_hybridmuon_ns5(
     float norm = sqrtf(norm_partials[0]);
     if (norm < 1.0e-7f) norm = 1.0e-7f;
     for (int index = tid; index < elements; index += 256) {
-        s_a[index] /= norm;
+        const int row = index / 96;
+        const int col = index - row * 96;
+        s_a[row * 100 + col] /= norm;
     }
     __syncthreads();
 
@@ -65,28 +78,29 @@ extern "C" __global__ void r3_hybridmuon_ns5(
             #pragma unroll
             for (int j = 0; j < 6; ++j) {
                 const int col = tx * 6 + j;
-                x_reg[i][j] = row < rows ? s_a[row * 96 + col] : 0.0f;
+                x_reg[i][j] = row < rows ? s_a[row * 100 + col] : 0.0f;
                 acc[i][j] = 0.0f;
             }
         }
 
         // G = X X^T. Each k step reuses six A and six B values for 36 FMAs.
+        #pragma unroll 2
         for (int k = 0; k < 96; ++k) {
             #pragma unroll
             for (int i = 0; i < 6; ++i) {
                 const int row = ty * 6 + i;
-                a_reg[i] = row < rows ? s_a[row * 96 + k] : 0.0f;
+                a_reg[i] = row < rows ? s_a[row * 100 + k] : 0.0f;
             }
             #pragma unroll
             for (int j = 0; j < 6; ++j) {
                 const int col = tx * 6 + j;
-                b_reg[j] = col < rows ? s_a[col * 96 + k] : 0.0f;
+                b_reg[j] = col < rows ? s_a[col * 100 + k] : 0.0f;
             }
             #pragma unroll
             for (int i = 0; i < 6; ++i) {
                 #pragma unroll
                 for (int j = 0; j < 6; ++j) {
-                    acc[i][j] += a_reg[i] * b_reg[j];
+                    acc[i][j] = __builtin_fmaf(a_reg[i], b_reg[j], acc[i][j]);
                 }
             }
         }
@@ -97,7 +111,7 @@ extern "C" __global__ void r3_hybridmuon_ns5(
             for (int j = 0; j < 6; ++j) {
                 const int col = tx * 6 + j;
                 if (row < rows && col < rows) {
-                    s_b[row * 96 + col] = acc[i][j];
+                    s_b[row * 100 + col] = acc[i][j];
                 }
                 acc[i][j] = 0.0f;
             }
@@ -105,22 +119,23 @@ extern "C" __global__ void r3_hybridmuon_ns5(
         __syncthreads();
 
         // Q = G X; overwrite X only after preserving each thread's 6x6 X tile.
+        #pragma unroll 2
         for (int k = 0; k < rows; ++k) {
             #pragma unroll
             for (int i = 0; i < 6; ++i) {
                 const int row = ty * 6 + i;
-                a_reg[i] = row < rows ? s_b[row * 96 + k] : 0.0f;
+                a_reg[i] = row < rows ? s_b[row * 100 + k] : 0.0f;
             }
             #pragma unroll
             for (int j = 0; j < 6; ++j) {
                 const int col = tx * 6 + j;
-                b_reg[j] = s_a[k * 96 + col];
+                b_reg[j] = s_a[k * 100 + col];
             }
             #pragma unroll
             for (int i = 0; i < 6; ++i) {
                 #pragma unroll
                 for (int j = 0; j < 6; ++j) {
-                    acc[i][j] += a_reg[i] * b_reg[j];
+                    acc[i][j] = __builtin_fmaf(a_reg[i], b_reg[j], acc[i][j]);
                 }
             }
         }
@@ -131,7 +146,7 @@ extern "C" __global__ void r3_hybridmuon_ns5(
             #pragma unroll
             for (int j = 0; j < 6; ++j) {
                 const int col = tx * 6 + j;
-                if (row < rows) s_a[row * 96 + col] = acc[i][j];
+                if (row < rows) s_a[row * 100 + col] = acc[i][j];
                 q_reg[i][j] = acc[i][j];
                 acc[i][j] = 0.0f;
             }
@@ -139,22 +154,23 @@ extern "C" __global__ void r3_hybridmuon_ns5(
         __syncthreads();
 
         // R = G Q. Keep Q in shared memory and in the output tile registers.
+        #pragma unroll 2
         for (int k = 0; k < rows; ++k) {
             #pragma unroll
             for (int i = 0; i < 6; ++i) {
                 const int row = ty * 6 + i;
-                a_reg[i] = row < rows ? s_b[row * 96 + k] : 0.0f;
+                a_reg[i] = row < rows ? s_b[row * 100 + k] : 0.0f;
             }
             #pragma unroll
             for (int j = 0; j < 6; ++j) {
                 const int col = tx * 6 + j;
-                b_reg[j] = s_a[k * 96 + col];
+                b_reg[j] = s_a[k * 100 + col];
             }
             #pragma unroll
             for (int i = 0; i < 6; ++i) {
                 #pragma unroll
                 for (int j = 0; j < 6; ++j) {
-                    acc[i][j] += a_reg[i] * b_reg[j];
+                    acc[i][j] = __builtin_fmaf(a_reg[i], b_reg[j], acc[i][j]);
                 }
             }
         }
@@ -167,17 +183,28 @@ extern "C" __global__ void r3_hybridmuon_ns5(
             for (int j = 0; j < 6; ++j) {
                 const int col = tx * 6 + j;
                 if (row < rows) {
-                    s_a[row * 96 + col] = 3.4445f * x_reg[i][j]
-                                           - 4.7750f * q_reg[i][j]
-                                           + 2.0315f * acc[i][j];
+                    s_a[row * 100 + col] = __builtin_fmaf(
+                        2.0315f, acc[i][j],
+                        __builtin_fmaf(-4.7750f, q_reg[i][j], 3.4445f * x_reg[i][j]));
                 }
             }
         }
         __syncthreads();
     }
 
-    const float scale = 0.18f * sqrtf(96.0f);
-    for (int index = tid; index < elements; index += 256) {
-        parameter[index] -= learning_rate * scale * s_a[index];
+    const float step_scale = learning_rate * 0.18f * sqrtf(96.0f);
+    const float4* parameter_vec4 = reinterpret_cast<const float4*>(parameter);
+    float4* parameter_out4 = reinterpret_cast<float4*>(parameter);
+    for (int vector_index = tid; vector_index < vector_elements; vector_index += 256) {
+        const int index = vector_index * 4;
+        const int row = index / 96;
+        const int col = index - row * 96;
+        const float4 old_parameter = parameter_vec4[vector_index];
+        float4 new_parameter;
+        new_parameter.x = old_parameter.x - step_scale * s_a[row * 100 + col];
+        new_parameter.y = old_parameter.y - step_scale * s_a[row * 100 + col + 1];
+        new_parameter.z = old_parameter.z - step_scale * s_a[row * 100 + col + 2];
+        new_parameter.w = old_parameter.w - step_scale * s_a[row * 100 + col + 3];
+        parameter_out4[vector_index] = new_parameter;
     }
 }
