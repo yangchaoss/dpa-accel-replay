@@ -16,6 +16,14 @@ _MAX_INPUTS = 32
 _MAX_INPUT_BYTES = 512 << 20
 
 
+def _zip_strict(*iterables):
+    """``zip`` that enforces equal lengths, usable below Python 3.10."""
+    lengths = {len(iterable) for iterable in iterables}
+    if len(lengths) > 1:
+        raise ValueError("zip() arguments have different lengths")
+    return zip(*iterables)
+
+
 @dataclass
 class _Slot:
     graph: object
@@ -132,7 +140,7 @@ class MusaEvalGraphReplayProvider:
                 return lower(*inputs)
         else:
             self.cache.move_to_end(key)
-            for static, value in zip(slot.static, inputs, strict=True):
+            for static, value in _zip_strict(slot.static, inputs):
                 if value is not None:
                     static.copy_(value)
         slot.graph.replay()
@@ -146,7 +154,7 @@ class MusaEvalGraphReplayProvider:
             None if value is None else torch.empty_like(value, device=device)
             for value in inputs
         )
-        for dest, value in zip(static, inputs, strict=True):
+        for dest, value in _zip_strict(static, inputs):
             if value is not None:
                 dest.copy_(value)
         torch.musa.synchronize(device)
