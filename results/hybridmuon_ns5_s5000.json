@@ -1,0 +1,20 @@
+{
+  "algorithm": "FP32 Gram + 5-step Newton-Schulz, 6x6 register tiles",
+  "block_threads": 256,
+  "four_step_iterations": 50,
+  "gpu": "MTT S5000",
+  "max_relative_inf_error_vs_cpu_fp32": 4.288844421327667e-06,
+  "max_relative_inf_error_vs_cpu_fp64": 2.4481063956517685e-06,
+  "mubin_bytes": 36560,
+  "musagraph_four_steps_ms": 4.9724072265625,
+  "musagraph_single_step_ms": 1.3932650756835938,
+  "shapes": {
+    "70x96": 6,
+    "96x96": 4
+  },
+  "single_step_iterations": 100,
+  "static_shared_bytes_per_block": 77824,
+  "tile": "16x16 threads, 6x6 values/thread",
+  "unroll_factor": 2,
+  "vectorized_global_access": "float4 load and store"
+}

@@ -1,0 +1,15 @@
+[build-system]
+requires = ["setuptools>=68","wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "deepmd-musa-replay"
+version = "0.1.0"
+requires-python = ">=3.10"
+dependencies = ["deepmd-musa-ext>=0.1,<0.2"]
+
+[project.entry-points."deepmd.pt_expt.eval_graph_replay"]
+musa = "deepmd_musa_replay.bootstrap:musa_factory"
+
+[tool.setuptools.packages.find]
+include = ["deepmd_musa_replay*"]

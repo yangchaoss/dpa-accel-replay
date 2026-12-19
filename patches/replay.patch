@@ -1,0 +1,27 @@
+--- a/deepmd/pt_expt/train/training.py
++++ b/deepmd/pt_expt/train/training.py
+@@ -1759,4 +1759,9 @@
+             task_buf_vals = ()
+ 
++        if not self.training and hasattr(_model, "_eval_replay_factory"):
++            from deepmd.pt_expt.train.replay import wrap_eval
++
++            compiled_lower = wrap_eval(self, _model, compiled_lower, atype_flat.device)
++
+         # See the dense path: an evaluation graph needs no surrounding tape.
+         with nullcontext() if self.training else torch.no_grad():
+@@ -2060,4 +2065,14 @@
+         )
+ 
++        replay_options = training_params.get("acceleration") or {}
++        if replay_options.get("graph_replay", "off") != "off":
++            from deepmd.pt_expt.train.replay import prepare_replay
++
++            for key, module in self.models.items():
++                prepare_replay(
++                    module, key, replay_options,
++                    self.enable_compile and self.compile_infer, DEVICE,
++                )
++
+         # The layout settles before the schedule below, because under
+         # ``mix:N`` it is what decides how many frames a batch holds, and the
