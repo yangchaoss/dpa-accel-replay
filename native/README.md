@@ -2,10 +2,14 @@
 
 This standalone path stages a private MUSA toolkit, builds a host MTRTC
 compiler helper and a `libmusa` driver bridge, compiles the vector probe and
-FP32 Gram/NS5 `.mu` kernels to MUBINs, and launches them from Python. The
-HybridMuon CTA keeps two padded 96x100 buffers plus the norm reduction in
-77,824 B of shared memory and uses one 256-thread block per matrix, with no
-global recurrence workspace.
+the generic FP32 Gram/NS5 `.mu` kernels to MUBINs, and launches them from Python.
+`r3_hybridmuon_step` takes one 256-thread block per Muon matrix of any shape with
+`min(rows, cols) <= 96` and `max(rows, cols) <= 128`, folding momentum, Magma
+damping, weight decay and five Newton-Schulz steps into the block; it uses
+padded 96x132 and 96x100 shared buffers plus a 4x256 reduction (93,192 B). The
+`r3_hybridmuon_adam` kernel handles flat non-matrix parameters. Both kernels pass
+their pointer/parameter arrays by value as struct arguments (verified on
+S5000).
 
 Set `CXX`, `MUSA_DEVICE_TOOLKIT`, `MUSA_RUNTIME_DIR`, `MUSA_RTC_INCLUDE`,
 `MUSA_DRIVER_INCLUDE`, `MUSA_DRIVER_LIBRARY_DIR`, and `R3_BUILD_DIR` for the
