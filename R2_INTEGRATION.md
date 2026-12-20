@@ -3,9 +3,9 @@
 This source-only PR has no DeePMD model dependency at runtime. For combined
 source-tree use with PR-3.2, put the PR-3.2 and PR-3.3 checkouts on
 `PYTHONPATH` (either order); both extend `deepmd_musa_replay.__path__`, so the
-modules remain importable from both independent branches. PR-3.4's `musa_ops`
-package has its own import name. Production wheel builds should combine the
-Python package sources and build one `deepmd-musa-replay` wheel. The native
+modules remain importable from both independent branches. The `musa_ops`
+package (V22 neighbours + deterministic CSR) lives in this repository and is
+packaged by the same `deepmd-musa-replay` wheel. The native
 kernel and driver bridge are built privately on the target image; no binary is
 committed.
 

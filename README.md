@@ -1,17 +1,22 @@
 # deepmd-musa-replay
 
-Bounded `MUSAGraph` replay for evaluation-only DeePMD-kit `pt_expt` lowers, plus
-the all-shape native C++ HybridMuon (NS5) optimizer kernels for the MUSA
-MTT S5000. The package ships three cooperating pieces:
+Route 3 (MUSA low-level runtime and operators) of the three-repo MUSA+DPA
+middleware. This one repository carries the whole MUSA low-level stack for the
+MTT S5000:
 
 * a guarded **compile2 symbolic-bucket cache** (`Compile2Cache`);
 * an **`eval_graph_replay` service provider** that captures and replays one pure
   evaluation lower per exact input signature;
 * **native FP32 HybridMuon** Muon/Adam kernels (`NativeHybridMuonNS5`) and their
-  single-launch Triton counterparts.
+  single-launch Triton counterparts;
+* the **`musa_ops` V22 dense neighbour operator** and the **deterministic
+  lock-free CSR reducer/gather**.
 
-It targets the pinned host `9314b9f85` with the `deepmd-musa-ext` runtime wheel,
-this host patch and overlay, and the `deepmd-musa-replay` wheel.
+The three-repo split (see §9) is: route 1 `deepmd-kit` (device-generic source),
+route 2 `deepmd-musa-ext` (MUSA adaptation layer and the `install_middleware.sh`
+entry point) and this route-3 repository. It targets the pinned host `9314b9f85`
+with the `deepmd-musa-ext` runtime wheel, this host patch and overlay, and the
+`deepmd-musa-replay` wheel.
 
 ## 1. Environment
 
@@ -196,7 +201,83 @@ the full-group arm (ten real Muon matrices with momentum + Magma, plus seven Ada
 parameters) in one `MUSAGraph`, and `tests/hybridmuon_fused_bench.py` records the
 Triton arm.
 
-## 5. Install, CLI and build
+## 5. `musa_ops` — V22 neighbours and deterministic lock-free CSR
+
+`musa_ops` is a source-only Python/Triton operator layer with no DeePMD imports
+and no fixed paths; every MUSA kernel is Triton JIT-compiled on first call. The
+CPU path imports only PyTorch and is the contract oracle, so it runs anywhere.
+The design splits the neighbour work into two independently verifiable
+operators:
+
+* **V22 dense neighbour table** (`musa_ops/v22.py`). `build_v22_graph` performs a
+  dense pairwise cutoff test over frame-major extended coordinates and compacts
+  the surviving directed pairs. **Periodic images are supplied by the caller**:
+  the operator receives `xyz` already extended with the ghost/image atoms (e.g.
+  an `N_ext = nloc * n_images` layout) plus an `owner` map that resolves each
+  extended atom to its local atom index. The operator never enumerates images or
+  owns a box.
+* **Deterministic lock-free CSR reducer/gather** (`musa_ops/csr.py`,
+  `segment_reduce_csr`). Edge payloads are summed by destination through a CSR
+  view. Each destination/channel tile is owned by one program that writes private
+  partials; a fixed final tree combines the partials. Output rows are never
+  mutated with atomics, so results are bitwise deterministic and independent of
+  scheduling. The autograd adjoint is a masked gather (`csr_gather`).
+
+On MUSA the V22 path fuses the dense mask, the ordered edge compaction and the
+owner-bounds check into one ordered two-pass compaction plus a single packed
+device-to-host read, replacing `torch.nonzero` and a separate bounds sync.
+
+```python
+from musa_ops import build_v22_graph, segment_reduce_csr
+
+graph = build_v22_graph(xyz, types, owner, nloc, cutoff)
+summed = segment_reduce_csr(data, dst, order, row_ptr, mask)
+```
+
+`build_v22_graph` takes `xyz: [F, N_ext, 3]` FP32/FP64, `types: [F, N_ext]` and
+`owner: [F, N_ext]` integral tensors on one device, plus integer `nloc` and a
+finite nonnegative inclusive `cutoff`. The returned `DenseNeighborGraph` contains
+`n_node [F]`, directed `edge_index [2, E]`, differentiable `edge_vec [E, 3]`
+with `edge_vec[k] = xyz[src] - xyz[dst]`, `edge_mask [E]`, and stable
+bidirectional CSR metadata `destination_order [E]` / `destination_row_ptr
+[F*nloc+1]` plus `source_order [E]` / `source_row_ptr [F*nloc+1]`.
+`segment_reduce_csr` takes strided FP32 `data: [E, C]`, integer `dst/order`,
+int64 `row_ptr: [R+1]`, and bool `mask: [E]`, all on one device, and returns
+`[R, C]` FP32 sums. `validate_csr_view` rejects stale or inconsistent CSR views
+(non-permutation `order`, out-of-range `dst`, or a `row_ptr` that disagrees with
+the ordered active edges) before any reduction runs.
+
+Measured on S5000 with `torch.library.opcheck`: **12/12 passed** (four checks
+each for `v22_mask`, `segment_reduce_csr`, `csr_gather`). Six-round device-event
+medians on the synthetic workload of 8 frames × 96 local atoms × 672 extended
+atoms, 32 CSR channels: V22 mask **112.29 us**, full graph build **1955.66 us**,
+CSR reduction **919.90 us**; MUSA/CPU parity tolerance `atol=2e-5, rtol=2e-5`
+(from `tests/benchmark_musa.py`).
+
+Boundary and fail-closed behaviour: the operator layer performs no periodic
+image enumeration and owns no box (the caller passes extended coordinates and a
+matching `owner` map); determinism and stable CSR ordering come from private
+partials, a fixed tree and stable sorts. Invalid inputs raise instead of
+degrading silently: malformed `xyz`/`types`, non-integral or out-of-bounds
+`owner`, out-of-range `dst`, non-permutation `order`, or a `row_ptr`
+inconsistent with the active edges all raise `ValueError` before any result is
+produced.
+
+CPU-only unit tests (no MUSA or Triton required):
+
+```sh
+PYTHONPATH="$PWD" python3 -m pytest -q tests/test_csr_cpu.py tests/test_v22_cpu.py
+```
+
+Hardware (MTT S5000) checks, each in a fresh process:
+
+```sh
+python3 tests/opcheck_musa.py       # opcheck + CPU-reference parity
+python3 tests/benchmark_musa.py     # synthetic S5000 microbenchmark
+python3 tests/stress_a01_musa.py --input-108 <a01_108.npz> --input-72 <a01_72.npz>
+```
+
+## 6. Install, CLI and build
 
 ### Python package
 
@@ -236,12 +317,14 @@ python3 tests/hybridmuon_fused_bench.py        # measure the Triton arm
 `deepmd_musa_replay/__init__.py` calls `pkgutil.extend_path`, so independent
 source trees that share the `deepmd_musa_replay` package name can be placed on
 `PYTHONPATH` together (`compile2_guard.py` from this tree, native HybridMuon from
-the same tree). For a production install, combine the Python sources and build a
-single `deepmd-musa-replay` distribution; never install two wheels with the same
+the same tree). The single `deepmd-musa-replay` distribution packages both
+`deepmd_musa_replay*` and `musa_ops*` (`pyproject.toml`), so a production install
+is one wheel containing the replay provider, the HybridMuon kernel bindings and
+the `musa_ops` V22/CSR operators; never install two wheels with the same
 distribution name separately. Bring in the runtime dependency source root so
 `deepmd_musa_replay/engine.py` can import `deepmd_musa_ext.runtime.workspace`.
 
-## 6. Applicable boundary and fail-closed behavior
+## 7. Applicable boundary and fail-closed behavior
 
 * **Only DPA4C-Nano matrix shapes are folded.** The native kernel accepts any
   `(rows, cols)` with `min(rows, cols) <= 96` and `max(rows, cols) <= 128`; the
@@ -254,12 +337,16 @@ distribution name separately. Bring in the runtime dependency source root so
   disjointness, alignment, dtype, device, finite scalars) is checked before a
   compiled or native call is dispatched, and a started replay/native call
   failure propagates without a retry or a second lower.
+* **`musa_ops` is caller-image, fail-closed.** Periodic images and the `owner`
+  map come from the caller; malformed tensors, out-of-range `owner`/`dst`,
+  non-permutation `order` or a `row_ptr` inconsistent with the active edges
+  raise `ValueError` before any result is produced.
 
-## 7. Tests
+## 8. Tests
 
 CPU-runnable `pytest` files cover the compile2 guard, the symbolic-bucket
-boundaries, the `eval_graph_replay` provider contract, and the direct-view /
-HybridMuon equivalence math:
+boundaries, the `eval_graph_replay` provider contract, the direct-view /
+HybridMuon equivalence math, and the `musa_ops` V22/CSR CPU contract (41 tests):
 
 ```sh
 PYTHONPATH="$PWD:<deepmd-musa-ext source root>" python3 -m pytest -q tests
@@ -268,12 +355,24 @@ PYTHONPATH="$PWD:<deepmd-musa-ext source root>" python3 -m pytest -q tests
 `deepmd_musa_replay/engine.py` imports `deepmd_musa_ext.runtime.workspace`, so the
 `deepmd-musa-ext` source root must be on `PYTHONPATH`. The `tests/*.py` scripts
 that are not `pytest` files (`energy.py`, `periodic.py`, `replay.py`,
-`h_*_bench.py`, `*_probe.py`, …) are hardware probes and are run manually on the
-target image. The CPU reference oracle is `tests/cpu_reference_accuracy.py`; the
-lifecycle and periodic comparisons need the runtime and replay wheels (and, for
-the periodic arm, the image geometry helpers and FP64 operator) on `PYTHONPATH`.
+`h_*_bench.py`, `benchmark_musa.py`, `opcheck_musa.py`, `stress_a01_musa.py`,
+`*_probe.py`, …) are hardware probes and are run manually on the target image.
+The CPU reference oracle is `tests/cpu_reference_accuracy.py`; the lifecycle and
+periodic comparisons need the runtime and replay wheels (and, for the periodic
+arm, the image geometry helpers and FP64 operator) on `PYTHONPATH`.
 
 For the native MTRTC FP32 NS5 kernel's direct R2 import API, tensor contract,
 private build procedure and H S5000 acceptance values, see
 [`R2_INTEGRATION.md`](R2_INTEGRATION.md). The PR-3.2 compile2 cache notes are in
 [`README-PR3-2.md`](README-PR3-2.md).
+
+## 9. Three routes = three repositories
+
+| Route | Repository | Responsibility |
+|---|---|---|
+| 1 | `yangchaoss/deepmd-kit` | Device-generic DPA `pt_expt` source: CLI, accelerator SPI v1, general correctness and cross-platform baseline |
+| 2 | `yangchaoss/deepmd-musa-ext` | MUSA adaptation layer: `FastNanoEngine`, device/workspace provider, AOTI freeze, and the `scripts/install_middleware.sh` entry point |
+| 3 | `yangchaoss/dpa-accel-replay` (this repository) | MUSA low-level runtime and operators: `compile2`, `eval_graph_replay`, `HybridMuon` NS5, `V22` neighbours + lock-free `CSR` (`musa_ops`) |
+
+`yangchaoss/dpa-accel-csr` was folded into this repository and archived; it is
+no longer a separate install input.
