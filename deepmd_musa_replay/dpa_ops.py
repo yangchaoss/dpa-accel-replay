@@ -180,7 +180,9 @@ _SCHEMAS = {
         "-> (Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor)"
     ),
     "segment_reduce_csr": (
-        "segment_reduce_csr(Tensor data, Tensor dst, Tensor order, Tensor ptr, Tensor mask) -> Tensor"
+        "segment_reduce_csr("
+        "Tensor data, Tensor dst, Tensor order, Tensor ptr, Tensor mask"
+        ") -> Tensor"
     ),
 }
 

@@ -269,7 +269,8 @@ def apply_adam(
         grad = gradients[index]
         mean = exp_avgs[index]
         square = exp_avg_sqs[index]
-        if mean.shape != parameter.shape or square.shape != parameter.shape or grad.shape != parameter.shape:
+        shapes = (mean.shape, square.shape, grad.shape)
+        if any(shape != parameter.shape for shape in shapes):
             raise ValueError(f"Adam[{index}] shape mismatch")
         mean.mul_(float(beta1)).add_(grad, alpha=1.0 - float(beta1))
         square.mul_(float(beta2)).addcmul_(grad, grad, value=1.0 - float(beta2))

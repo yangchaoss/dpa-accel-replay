@@ -77,9 +77,13 @@ def test_momentum_magma_decay_and_damping_arithmetic_matches_the_kernel():
         value = update + momentum * (buffer - update)
         orth = ns5_reference(value, torch.float32)
         dot = float(torch.sum(buffer * update))
-        denom = max(float(torch.linalg.vector_norm(buffer)) * float(torch.linalg.vector_norm(update)), 1.0e-12)
+        norm_product = float(torch.linalg.vector_norm(buffer)) * float(
+            torch.linalg.vector_norm(update)
+        )
+        denom = max(norm_product, 1.0e-12)
         cosine = min(max(dot / denom, -1.0), 1.0)
-        raw = (float(torch.sigmoid(torch.tensor(cosine * 0.5))) - hg.MAGMA_SMIN) / (hg.MAGMA_SMAX - hg.MAGMA_SMIN)
+        gated = float(torch.sigmoid(torch.tensor(cosine * 0.5)))
+        raw = (gated - hg.MAGMA_SMIN) / (hg.MAGMA_SMAX - hg.MAGMA_SMIN)
         raw = min(max(raw, 0.0), 1.0)
         score = hg.MAGMA_EMA * float(score) + (1.0 - hg.MAGMA_EMA) * raw
         damp = hg.MAGMA_MIN + (1.0 - hg.MAGMA_MIN) * score
@@ -119,7 +123,9 @@ def test_adam_step_matches_bias_corrected_reference():
         denom = (square / b2).sqrt().add(eps)
         expected.append(param - ss * mean / denom)
 
-    hg.apply_adam(grads, means, squares, params, step_sizes, bias2, beta1=beta1, beta2=beta2, eps=eps)
+    hg.apply_adam(
+        grads, means, squares, params, step_sizes, bias2, beta1=beta1, beta2=beta2, eps=eps
+    )
     for param, reference in zip(params, expected):
         assert relative_inf(param, reference) < 1.0e-6
 

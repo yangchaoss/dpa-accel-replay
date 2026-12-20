@@ -81,7 +81,8 @@ def csr_fixtures(device):
     mask = torch.tensor([1, 1, 0, 1, 1], dtype=torch.bool, device=device)
     keys = torch.where(mask, dst, torch.full_like(dst, 3))
     order = torch.argsort(keys, stable=True)
-    ptr = torch.searchsorted(keys.index_select(0, order), torch.arange(4, dtype=torch.int64, device=device))
+    positions = torch.arange(4, dtype=torch.int64, device=device)
+    ptr = torch.searchsorted(keys.index_select(0, order), positions)
     data = torch.randn(5, 7, device=device)
     return data, dst, order, ptr, mask
 
@@ -121,16 +122,22 @@ def main() -> None:
         for update, parameter, shape in zip(updates, parameters, shapes):
             cpu = update.cpu()
             scale = lr * coeff * math.sqrt(float(max(shape)))
-            errors32.append(relative_inf(parameter.cpu(), -scale * ns5_reference(cpu, torch.float32)))
-            errors64.append(relative_inf(parameter.cpu(), -scale * ns5_reference(cpu, torch.float64)))
+            ref32 = ns5_reference(cpu, torch.float32)
+            ref64 = ns5_reference(cpu, torch.float64)
+            errors32.append(relative_inf(parameter.cpu(), -scale * ref32))
+            errors64.append(relative_inf(parameter.cpu(), -scale * ref64))
 
         timed_params = [torch.zeros(shape, device=device) for shape in shapes]
         dispatched_ms = time_ms(
-            lambda: dpa_ops.hybridmuon_ns5_step(updates, timed_params, learning_rate=lr, lr_adjust_coeff=coeff),
+            lambda: dpa_ops.hybridmuon_ns5_step(
+                updates, timed_params, learning_rate=lr, lr_adjust_coeff=coeff
+            ),
             args.iterations,
         )
         eager_params = [torch.zeros(shape, device=device) for shape in shapes]
-        eager_ms = time_ms(lambda: eager_step(updates, eager_params, lr, coeff, 0.0), args.iterations)
+        eager_ms = time_ms(
+            lambda: eager_step(updates, eager_params, lr, coeff, 0.0), args.iterations
+        )
         sweep_results[name] = {
             "matrices": len(shapes),
             "max_side": max(max(shape) for shape in shapes),
@@ -151,15 +158,24 @@ def main() -> None:
     scores = [torch.full((1,), 0.5, device=device) for _ in mixed]
     full_ms = time_ms(
         lambda: dpa_ops.hybridmuon_ns5_step(
-            updates, parameters, learning_rate=lr, lr_adjust_coeff=coeff,
-            momentum=momentum, momentum_buffers=buffers, magma_scores=scores, weight_decay=weight_decay,
+            updates,
+            parameters,
+            learning_rate=lr,
+            lr_adjust_coeff=coeff,
+            momentum=momentum,
+            momentum_buffers=buffers,
+            magma_scores=scores,
+            weight_decay=weight_decay,
         ),
         args.iterations,
     )
     assert all(bool(torch.isfinite(p).all()) for p in parameters)
 
     data, dst, order, ptr, mask = csr_fixtures(device)
-    xyz = torch.tensor([[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [2.0, 0.0, 0.0]]], device=device)
+    xyz = torch.tensor(
+        [[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [2.0, 0.0, 0.0]]],
+        device=device,
+    )
     types = torch.tensor([[0, 1, 0, 0]], dtype=torch.int64, device=device)
     owner = torch.tensor([[0, 1, 2, 0]], dtype=torch.int64, device=device)
     checks = {
@@ -178,7 +194,9 @@ def main() -> None:
             torch.ops.deepmd.v22_build_graph, (xyz, types, owner, 3, 1.0), raise_exception=False
         ),
         "segment_reduce_csr": torch.library.opcheck(
-            torch.ops.deepmd.segment_reduce_csr, (data, dst, order, ptr, mask), raise_exception=False
+            torch.ops.deepmd.segment_reduce_csr,
+            (data, dst, order, ptr, mask),
+            raise_exception=False,
         ),
     }
     assert all(value == "SUCCESS" for row in checks.values() for value in row.values()), checks

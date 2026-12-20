@@ -231,7 +231,7 @@ Every operator has a CPU reference kernel and a Meta fake, and, when
 (`PrivateUse1` under the standard rename; `musa_dispatch_target()` reports the
 exact pair). `torch.library.opcheck` passes for all four on CPU and on MUSA.
 
-Measured on S5000 (`tests/dpa_ops_musa_probe.py`, 100 iterations, device-event
+Measured on S5000 (`tests/benchmarks/dpa_ops_musa_probe.py`, 100 iterations, device-event
 mean per step; max relative infinity error vs CPU FP32 / FP64 five-step
 references):
 
@@ -248,7 +248,7 @@ The native single-block kernel is unchanged: the Nano group still measures
 momentum + Magma group.
 
 ```sh
-PYTHONPATH="$PWD" python3 tests/dpa_ops_musa_probe.py --build-dir "$R3_BUILD_DIR"
+PYTHONPATH="$PWD" python3 tests/benchmarks/dpa_ops_musa_probe.py --build-dir "$R3_BUILD_DIR"
 ```
 
 ## 5. `musa_ops` — V22 neighbours and deterministic lock-free CSR

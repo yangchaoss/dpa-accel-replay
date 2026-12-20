@@ -77,7 +77,9 @@ def test_dispatched_adam_matches_the_reference():
         mean = beta1 * mean + (1.0 - beta1) * grad
         square = beta2 * square + (1.0 - beta2) * grad * grad
         expected.append(param - ss * mean / (square / b2).sqrt().add(eps))
-    dpa_ops.hybridmuon_adam_step(grads, means, squares, params, step_sizes, bias2, beta1=beta1, beta2=beta2, eps=eps)
+    dpa_ops.hybridmuon_adam_step(
+        grads, means, squares, params, step_sizes, bias2, beta1=beta1, beta2=beta2, eps=eps
+    )
     for param, reference in zip(params, expected):
         assert relative_inf(param, reference) < 1.0e-6
 
@@ -116,7 +118,18 @@ def test_opcheck_passes_for_every_dispatched_operator():
     checks = {
         "hybridmuon_ns5_step": torch.library.opcheck(
             torch.ops.deepmd.hybridmuon_ns5_step,
-            (updates, parameters, buffers, scores, [1.0] * 3, [1.0] * 3, [1.0] * 3, 0.9, True, True),
+            (
+                updates,
+                parameters,
+                buffers,
+                scores,
+                [1.0] * 3,
+                [1.0] * 3,
+                [1.0] * 3,
+                0.9,
+                True,
+                True,
+            ),
             raise_exception=False,
         ),
         "hybridmuon_adam_step": torch.library.opcheck(
@@ -125,10 +138,14 @@ def test_opcheck_passes_for_every_dispatched_operator():
             raise_exception=False,
         ),
         "v22_build_graph": torch.library.opcheck(
-            torch.ops.deepmd.v22_build_graph, (xyz, types, owner, nloc, cutoff), raise_exception=False
+            torch.ops.deepmd.v22_build_graph,
+            (xyz, types, owner, nloc, cutoff),
+            raise_exception=False,
         ),
         "segment_reduce_csr": torch.library.opcheck(
-            torch.ops.deepmd.segment_reduce_csr, (data, dst, order, ptr, mask), raise_exception=False
+            torch.ops.deepmd.segment_reduce_csr,
+            (data, dst, order, ptr, mask),
+            raise_exception=False,
         ),
     }
     assert all(value == "SUCCESS" for row in checks.values() for value in row.values()), checks
