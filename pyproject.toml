@@ -5,11 +5,16 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "deepmd-musa-replay"
 version = "0.1.0"
+description = "Route-3 MUSA low-level stack: bounded MUSAGraph replay, all-shape HybridMuon NS5 kernels, V22 neighbours and deterministic CSR"
 requires-python = ">=3.10"
-dependencies = ["deepmd-musa-ext>=0.1,<0.2"]
+dependencies = ["deepmd-musa-ext>=0.1,<0.2", "torch>=2.4"]
+
+[project.optional-dependencies]
+musa = ["triton>=3.0"]
+test = ["pytest>=7"]
 
 [project.entry-points."deepmd.pt_expt.eval_graph_replay"]
 musa = "deepmd_musa_replay.bootstrap:musa_factory"
 
 [tool.setuptools.packages.find]
-include = ["deepmd_musa_replay*"]
+include = ["deepmd_musa_replay*", "musa_ops*"]
