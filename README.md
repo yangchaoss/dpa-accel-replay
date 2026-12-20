@@ -9,6 +9,8 @@ MTT S5000:
   evaluation lower per exact input signature;
 * **native FP32 HybridMuon** Muon/Adam kernels (`NativeHybridMuonNS5`) and their
   single-launch Triton counterparts;
+* a **full-size HybridMuon NS5 GEMM path** and the standard **`deepmd::`
+  `torch.library` operator surface**;
 * the **`musa_ops` V22 dense neighbour operator** and the **deterministic
   lock-free CSR reducer/gather**.
 
@@ -201,6 +203,54 @@ the full-group arm (ten real Muon matrices with momentum + Magma, plus seven Ada
 parameters) in one `MUSAGraph`, and `tests/hybridmuon_fused_bench.py` records the
 Triton arm.
 
+### Full-size `HybridMuon` and the `deepmd::` dispatcher
+
+`deepmd_musa_replay.hybridmuon_general` extends the same five-step FP32
+Gram/Newton-Schulz recurrence, Nesterov momentum, Magma-lite damping and weight
+decay to **any** 2-D matrix shape (`128/256/512+`, covering `DPA4C-Mini/Air/Plus`
+and `DPA4`) and **any** group length. Matrices are canonicalized to their wide
+orientation and bucketed by shape; each bucket runs the recurrence as batched
+GEMMs (`torch.bmm` -> muBLAS on MUSA), and the momentum, damping score, weight
+decay and in-place parameter update stay on device. `hybridmuon_general` also
+provides `apply_adam` for the non-matrix parameters and a `route_step` helper
+that sends `min<=96, max<=128, <=16` groups back to the native single-block
+kernel, so the Nano fast path is untouched.
+
+`deepmd_musa_replay.dpa_ops` registers the route-3 operator surface with the
+standard `torch.library` API under the `deepmd::` namespace:
+
+| Operator | Schema summary | Mutates |
+|---|---|---|
+| `deepmd::hybridmuon_ns5_step` | full-size NS5 group step | `parameters`, `momentum`, `magma_scores` |
+| `deepmd::hybridmuon_adam_step` | bias-corrected Adam group step | `exp_avgs`, `exp_avg_sqs`, `parameters` |
+| `deepmd::v22_build_graph` | dense V22 graph + CSR metadata | none |
+| `deepmd::segment_reduce_csr` | deterministic lock-free CSR reduction | none |
+
+Every operator has a CPU reference kernel and a Meta fake, and, when
+`torch_musa` is importable, a kernel at the resolved MUSA dispatch key
+(`PrivateUse1` under the standard rename; `musa_dispatch_target()` reports the
+exact pair). `torch.library.opcheck` passes for all four on CPU and on MUSA.
+
+Measured on S5000 (`tests/dpa_ops_musa_probe.py`, 100 iterations, device-event
+mean per step; max relative infinity error vs CPU FP32 / FP64 five-step
+references):
+
+| Group | Matrices | Dispatched ms | Eager ms | Speedup | Err FP32 | Err FP64 |
+|---|---|---|---|---|---|---|
+| Nano (70x96/96x96) | 10 | 3.24 | 10.86 | 3.4x | 3.70e-6 | 2.56e-6 |
+| Mini (128x128) | 8 | 2.03 | 8.65 | 4.3x | 3.76e-6 | 3.24e-6 |
+| Air/Plus (256/512) | 11 | 4.51 | 12.56 | 2.8x | 5.31e-6 | 4.14e-6 |
+| DPA4 (512/768) | 6 | 2.96 | 6.29 | 2.1x | 6.77e-6 | 4.42e-6 |
+| Wide group (256x256) | 20 | 3.23 | 20.48 | 6.3x | 5.39e-6 | 4.52e-6 |
+
+The native single-block kernel is unchanged: the Nano group still measures
+**2.11 ms/step**, and the native and dispatched paths agree to `1.2e-7` on a
+momentum + Magma group.
+
+```sh
+PYTHONPATH="$PWD" python3 tests/dpa_ops_musa_probe.py --build-dir "$R3_BUILD_DIR"
+```
+
 ## 5. `musa_ops` — V22 neighbours and deterministic lock-free CSR
 
 `musa_ops` is a source-only Python/Triton operator layer with no DeePMD imports
@@ -326,9 +376,12 @@ distribution name separately. Bring in the runtime dependency source root so
 
 ## 7. Applicable boundary and fail-closed behavior
 
-* **Only DPA4C-Nano matrix shapes are folded.** The native kernel accepts any
-  `(rows, cols)` with `min(rows, cols) <= 96` and `max(rows, cols) <= 128`; the
-  fused Triton path is specialized for `70x96` and `96x96`.
+* **Only DPA4C-Nano matrix shapes use the single-block kernel.** The native
+  kernel accepts any `(rows, cols)` with `min(rows, cols) <= 96` and
+  `max(rows, cols) <= 128`; the fused Triton path is specialized for `70x96` and
+  `96x96`. Larger Mini/Air/Plus/DPA4 shapes and group lengths beyond `16` are
+  served by the batched `deepmd::hybridmuon_ns5_step` path, so the native bound
+  only limits the fast path, never correctness.
 * **Out-of-range shapes fall back to the untouched eager path.** A matrix outside
   those bounds, a non-FP32 update, a misaligned or aliasing tensor, or a bad
   argument count raises or returns to the caller's eager implementation rather
@@ -346,7 +399,9 @@ distribution name separately. Bring in the runtime dependency source root so
 
 CPU-runnable `pytest` files cover the compile2 guard, the symbolic-bucket
 boundaries, the `eval_graph_replay` provider contract, the direct-view /
-HybridMuon equivalence math, and the `musa_ops` V22/CSR CPU contract (41 tests):
+HybridMuon equivalence math, the full-size `HybridMuon` NS5/Adam contract, the
+`deepmd::` `torch.library` registration and the `musa_ops` V22/CSR CPU contract
+(54 tests):
 
 ```sh
 PYTHONPATH="$PWD:<deepmd-musa-ext source root>" python3 -m pytest -q tests
