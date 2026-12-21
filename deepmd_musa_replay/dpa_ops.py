@@ -192,29 +192,36 @@ def register() -> "torch.library.Library":
     global _lib, _registered
     if _registered:
         return _lib
-    _lib = torch.library.Library(_NAMESPACE, "DEF")
-    for schema in _SCHEMAS.values():
+    _lib = torch.library.Library(_NAMESPACE, "FRAGMENT")
+    missing = []
+    for name, schema in _SCHEMAS.items():
+        # The host defines the same ``deepmd::`` schemas in
+        # ``deepmd.pt_expt.dispatch``; share them instead of redefining.
+        if hasattr(torch.ops.deepmd, name):
+            continue
         _lib.define(schema)
-    _lib.impl("hybridmuon_ns5_step", _ns5_impl, "CPU")
-    _lib.impl("hybridmuon_adam_step", _adam_impl, "CPU")
-    _lib.impl("v22_build_graph", _build_v22_graph_impl, "CPU")
-    _lib.impl("segment_reduce_csr", _reduce_impl, "CPU")
-    torch.library.register_fake("deepmd::hybridmuon_ns5_step", _ns5_fake)
-    torch.library.register_fake("deepmd::hybridmuon_adam_step", _adam_fake)
-    torch.library.register_fake("deepmd::v22_build_graph", _build_v22_graph_fake)
-    torch.library.register_fake("deepmd::segment_reduce_csr", _reduce_fake)
-    torch.library.register_autograd(
-        torch.ops.deepmd.segment_reduce_csr.default,
-        _backward_reduce,
-        setup_context=_setup_reduce,
-    )
+        missing.append(name)
+    impls = {
+        "hybridmuon_ns5_step": (_ns5_impl, _ns5_fake),
+        "hybridmuon_adam_step": (_adam_impl, _adam_fake),
+        "v22_build_graph": (_build_v22_graph_impl, _build_v22_graph_fake),
+        "segment_reduce_csr": (_reduce_impl, _reduce_fake),
+    }
+    for name in missing:
+        impl, fake = impls[name]
+        _lib.impl(name, impl, "CPU")
+        torch.library.register_fake(f"deepmd::{name}", fake)
+    if "segment_reduce_csr" in missing:
+        torch.library.register_autograd(
+            torch.ops.deepmd.segment_reduce_csr.default,
+            _backward_reduce,
+            setup_context=_setup_reduce,
+        )
 
     key = _target_key()
     if key is not None:
-        _lib.impl("hybridmuon_ns5_step", _ns5_impl, key)
-        _lib.impl("hybridmuon_adam_step", _adam_impl, key)
-        _lib.impl("v22_build_graph", _build_v22_graph_impl, key)
-        _lib.impl("segment_reduce_csr", _reduce_impl, key)
+        for name, (impl, _fake) in impls.items():
+            _lib.impl(name, impl, key)
     _registered = True
     return _lib
 
