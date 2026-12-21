@@ -243,30 +243,61 @@ def hybridmuon_ns5_step(
     weight_decay: float = 0.0,
     magma_scores: Sequence[torch.Tensor] | None = None,
     damping: Sequence[float] | None = None,
+    nesterov: bool | Sequence[bool] = True,
 ) -> None:
     """Dispatched full-size HybridMuon NS5 step (see :func:`hybridmuon_general.
-    apply_step`)."""
+    apply_step`).
+
+    Entries may be 2-D matrices or ``[B, M, N]`` batches with ``B >= 1``;
+    ``weight_decay`` may take any finite value.
+    """
     count = len(parameters)
     if len(updates) != count or count < 1:
         raise ValueError("updates and parameters must be non-empty and equal length")
     decay = 1.0 - float(learning_rate) * float(weight_decay)
     lr_scales = [
-        float(learning_rate) * float(lr_adjust_coeff) * math.sqrt(float(max(p.shape)))
+        float(learning_rate) * float(lr_adjust_coeff) * math.sqrt(float(max(_hg.tensor_shape(p))))
         for p in parameters
     ]
     dampings = [1.0] * count if damping is None else [float(v) for v in damping]
-    torch.ops.deepmd.hybridmuon_ns5_step(
-        list(updates),
-        list(parameters),
-        list(momentum_buffers) if momentum_buffers is not None else [],
-        list(magma_scores) if magma_scores is not None else [],
-        lr_scales,
-        [decay] * count,
-        dampings,
-        0.0 if momentum is None else float(momentum),
-        momentum is not None,
-        magma_scores is not None,
-    )
+    if isinstance(nesterov, bool):
+        nesterovs = [nesterov] * count
+    elif len(nesterov) == count:
+        nesterovs = [bool(v) for v in nesterov]
+    elif len(nesterov) == 1:
+        nesterovs = [bool(nesterov[0])] * count
+    else:
+        raise ValueError("nesterov must match the matrix count")
+    uniform = len({decay} | set(nesterovs)) == 1
+    if uniform:
+        torch.ops.deepmd.hybridmuon_ns5_step(
+            list(updates),
+            list(parameters),
+            list(momentum_buffers) if momentum_buffers is not None else [],
+            list(magma_scores) if magma_scores is not None else [],
+            lr_scales,
+            [decay] * count,
+            dampings,
+            0.0 if momentum is None else float(momentum),
+            momentum is not None,
+            magma_scores is not None,
+        )
+        return
+    # ``deepmd::hybridmuon_ns5_step`` carries one Nesterov flag per call, so a
+    # group that mixes recurrences is applied pair by pair with its own flag.
+    for index, (update, parameter) in enumerate(zip(updates, parameters)):
+        torch.ops.deepmd.hybridmuon_ns5_step(
+            [update],
+            [parameter],
+            [] if momentum_buffers is None else [momentum_buffers[index]],
+            [] if magma_scores is None else [magma_scores[index]],
+            [lr_scales[index]],
+            [decay],
+            [dampings[index]],
+            0.0 if momentum is None else float(momentum),
+            momentum is not None,
+            magma_scores is not None,
+        )
 
 
 def hybridmuon_adam_step(

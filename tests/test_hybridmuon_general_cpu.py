@@ -18,14 +18,20 @@ _NS_A, _NS_B, _NS_C = 3.4445, -4.7750, 2.0315
 
 
 def ns5_reference(update: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
-    value = update.to(dtype=dtype).unsqueeze(0)
-    value = value / torch.linalg.vector_norm(value).clamp(min=1.0e-7)
+    """Independent NS5 factor for one matrix or a ``[B, M, N]`` batch."""
+    batched = update.ndim == 3
+    value = update.to(dtype=dtype)
+    if not batched:
+        value = value.unsqueeze(0)
+    flat = value.reshape(value.shape[0], -1)
+    norm = torch.linalg.vector_norm(flat, dim=1).clamp(min=1.0e-7)
+    value = value / norm.view(-1, 1, 1)
     for _ in range(5):
         gram = torch.bmm(value, value.transpose(1, 2))
         gram_square = torch.bmm(gram, gram)
         polynomial = _NS_B * gram + _NS_C * gram_square
         value = _NS_A * value + torch.bmm(polynomial, value)
-    return value[0]
+    return value if batched else value[0]
 
 
 def relative_inf(actual: torch.Tensor, reference: torch.Tensor) -> float:
@@ -160,3 +166,56 @@ def test_native_eligibility_and_routing_default_to_the_general_path():
     assert hg.route_step(None, updates, parameters, learning_rate=1.0e-4) == "general"
     wide = [torch.randn(256, 512) for _ in range(17)]
     assert hg.native_eligible(wide, [torch.zeros(256, 512) for _ in range(17)]) is False
+
+
+def test_batched_buckets_and_any_weight_decay_beat_the_error_gate():
+    torch.manual_seed(20261221)
+    coeff = 0.18
+    for batch in (1, 3):
+        for rows, cols in ((70, 128), (128, 70), (64, 64), (33, 200)):
+            updates = torch.randn(batch, rows, cols)
+            reference = ns5_reference(updates, torch.float64)
+            scale = coeff * math.sqrt(float(max(rows, cols)))
+            for decay in (0.0, 0.001, 0.01):
+                # A zero stand-in and unit scale leave exactly ``-orth`` behind,
+                # so the orthogonal factor itself is what gets compared.
+                parameter = torch.zeros(batch, rows, cols)
+                hg.apply_matrix_group(
+                    (updates,), (parameter,), None, None,
+                    (1.0,), (0.0,), (1.0,), 0.0, False, False,
+                )
+                assert relative_inf(-parameter, reference) < 1.0e-5
+                # A nonzero weight decay is arithmetic, not an admission gate:
+                # ``p <- p*decay - coeff*sqrt(max)*orth`` for every sample.
+                start = torch.randn(batch, rows, cols)
+                parameter = start.clone()
+                hg.apply_matrix_group(
+                    (updates,), (parameter,), None, None,
+                    (coeff * math.sqrt(float(max(rows, cols))),), (1.0 - decay,),
+                    (1.0,), 0.0, False, False,
+                )
+                expected = start.double() * (1.0 - decay) - scale * reference
+                assert relative_inf(parameter, expected) < 1.0e-5
+
+
+def test_nesterov_and_plain_momentum_follow_the_host_recurrence():
+    torch.manual_seed(20261222)
+    factor = 0.85
+    for rows, cols in ((70, 128), (128, 70)):
+        for batch in (1, 2):
+            updates = torch.randn(batch, rows, cols)
+            start = torch.randn(batch, rows, cols) * 0.1
+            momentum = start.double() * factor + (1.0 - factor) * updates.double()
+            for nesterov in (True, False):
+                buffer = start.clone()
+                parameter = torch.zeros(batch, rows, cols)
+                hg.apply_matrix_group(
+                    (updates,), (parameter,), (buffer,), None, (1.0,), (0.0,),
+                    (1.0,), factor, True, False, (nesterov,),
+                )
+                assert relative_inf(buffer, momentum) < 1.0e-5
+                value = momentum
+                if nesterov:
+                    value = updates.double() + factor * (momentum - updates.double())
+                expected = ns5_reference(value, torch.float64)
+                assert relative_inf(-parameter, expected) < 1.0e-5

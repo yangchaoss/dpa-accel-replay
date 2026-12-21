@@ -53,11 +53,24 @@ NATIVE_MAX_MATRICES = 16
 
 
 def _wide_view(matrix: torch.Tensor) -> tuple[torch.Tensor, bool]:
-    """Return ``(wide_matrix, transposed)`` with the small side as rows."""
-    rows, cols = matrix.shape
+    """Return ``(wide_matrix, transposed)`` with the small side as rows.
+
+    A batched ``[B, M, N]`` entry keeps its batch axis and is transposed over
+    the two matrix axes only.
+    """
+    rows, cols = matrix.shape[-2:]
     if rows <= cols:
         return matrix, False
+    if matrix.ndim == 3:
+        return matrix.transpose(-2, -1), True
     return matrix.transpose(0, 1), True
+
+
+def tensor_shape(tensor: torch.Tensor) -> tuple[int, int]:
+    """Return the matrix shape of a 2-D entry or a ``[B, M, N]`` batch."""
+    if tensor.ndim == 3:
+        return int(tensor.shape[1]), int(tensor.shape[2])
+    return int(tensor.shape[-2]), int(tensor.shape[-1])
 
 
 def _orthogonalize_wide(matrices: Sequence[torch.Tensor]) -> list[torch.Tensor]:
@@ -79,10 +92,19 @@ def _magma_damp(
     grad: torch.Tensor,
     score: torch.Tensor,
 ) -> torch.Tensor:
-    """Return the Magma-lite damping for one matrix, updating ``score``."""
-    dot = torch.sum(momentum_buffer * grad)
-    norm_m = torch.sqrt(torch.sum(momentum_buffer * momentum_buffer))
-    norm_g = torch.sqrt(torch.sum(grad * grad))
+    """Return the Magma-lite damping, updating ``score``.
+
+    A 2-D matrix reduces over every element; a batched ``[B, M, N]`` entry
+    reduces over ``M * N`` per sample, so ``score`` holds one value per sample
+    and the returned damping broadcasts as ``[B, 1, 1]``.
+    """
+    if grad.ndim == 3:
+        axes = (1, 2)
+    else:
+        axes = tuple(range(grad.ndim))
+    dot = torch.sum(momentum_buffer * grad, dim=axes)
+    norm_m = torch.sqrt(torch.sum(momentum_buffer * momentum_buffer, dim=axes))
+    norm_g = torch.sqrt(torch.sum(grad * grad, dim=axes))
     denom = torch.clamp(norm_m * norm_g, min=MAGMA_EPS)
     cosine = torch.clamp(dot / denom, -1.0, 1.0)
     raw = torch.clamp(
@@ -92,7 +114,8 @@ def _magma_damp(
     )
     updated = MAGMA_EMA * score + (1.0 - MAGMA_EMA) * raw
     score.copy_(updated)
-    return MAGMA_MIN + (1.0 - MAGMA_MIN) * updated
+    damping = MAGMA_MIN + (1.0 - MAGMA_MIN) * updated
+    return damping.view(-1, 1, 1) if grad.ndim == 3 else damping
 
 
 def _validate_pair(update: torch.Tensor, parameter: torch.Tensor, index: int) -> None:
@@ -102,8 +125,10 @@ def _validate_pair(update: torch.Tensor, parameter: torch.Tensor, index: int) ->
         raise ValueError("updates and parameters must share a device")
     if update.dtype != torch.float32 or parameter.dtype != torch.float32:
         raise ValueError(f"matrix {index} must be FP32")
-    if update.shape != parameter.shape or update.ndim != 2:
-        raise ValueError(f"matrix {index} must be a 2D update/parameter pair")
+    if update.shape != parameter.shape or update.ndim not in (2, 3):
+        raise ValueError(f"matrix {index} must be a 2D or batched 3D update/parameter pair")
+    if update.ndim == 3 and update.shape[0] < 1:
+        raise ValueError(f"matrix {index} must hold at least one matrix in its batch")
 
 
 @torch.no_grad()
@@ -118,6 +143,7 @@ def apply_matrix_group(
     momentum_factor: float,
     use_momentum: bool,
     use_magma: bool,
+    nesterovs: Sequence[bool] | None = None,
 ) -> None:
     """Device-side primitive: per-matrix ``lr_scale`` / ``decay`` / ``damping``.
 
@@ -125,6 +151,13 @@ def apply_matrix_group(
     executed with batched GEMM (muBLAS) on the matrices' device for any shape or
     group length.  Scales are per-matrix so the op layer can forward its list
     arguments without a host sync.
+
+    Every entry may be a 2-D matrix or a ``[B, M, N]`` group of ``B >= 1``
+    matrices; a 3-D entry is orthogonalized as one batched GEMM, and its
+    momentum buffer and Magma score carry one value per sample.  ``nesterovs``
+    selects the host momentum recurrence per matrix: ``m <- mu*m + (1-mu)*g``
+    then ``g + mu*(m - g)`` when true, plain ``m`` when false.  ``None`` keeps
+    the Nesterov form.
     """
     if len(updates) != len(parameters):
         raise ValueError("updates and parameters must have equal length")
@@ -140,6 +173,10 @@ def apply_matrix_group(
         raise ValueError("magma_scores must match the matrix count")
     if use_magma and not use_momentum:
         raise ValueError("magma damping requires momentum buffers")
+    if nesterovs is None:
+        nesterovs = [True] * count
+    elif len(nesterovs) != count:
+        raise ValueError("nesterovs must match the matrix count")
 
     device = parameters[0].device
     canonical: list[torch.Tensor] = []
@@ -155,30 +192,50 @@ def apply_matrix_group(
             if buffer.shape != update.shape or buffer.device != device:
                 raise ValueError(f"momentum[{index}] shape/device mismatch")
             buffer.mul_(float(momentum_factor)).add_(update, alpha=1.0 - float(momentum_factor))
-            value = update + float(momentum_factor) * (buffer - update)
-            wide, flipped = _wide_view(value.contiguous())
+            if nesterovs[index]:
+                value = update + float(momentum_factor) * (buffer - update)
+            else:
+                value = buffer
+        if value.ndim == 3:
+            # Orthogonalize each sample of a batch as an independent matrix.
+            for sample in range(value.shape[0]):
+                wide, flipped = _wide_view(value[sample].contiguous())
+                canonical.append(wide)
+                transposed.append(flipped)
         else:
-            wide, flipped = _wide_view(update.contiguous())
-        canonical.append(wide)
-        transposed.append(flipped)
+            wide, flipped = _wide_view(value.contiguous())
+            canonical.append(wide)
+            transposed.append(flipped)
         if use_magma:
             score = magma_scores[index]
-            if score.numel() != 1:
-                raise ValueError(f"magma_score[{index}] must hold one float")
+            expected = update.shape[0] if update.ndim == 3 else 1
+            if score.numel() != expected:
+                raise ValueError(f"magma_score[{index}] must hold {expected} float(s)")
             damps.append(_magma_damp(momentum_buffers[index], update, score))
         else:
-            damps.append(torch.as_tensor(float(dampings[index]), device=device))
+            dampings_t = torch.as_tensor(float(dampings[index]), device=device)
+            damps.append(dampings_t)
+
+    # The wide orientation of both a 2-D matrix and a ``[B, M, N]`` sample is
+    # 2-D, so one flat list covers either input layout and stacks per shape.
+    owners: list[tuple[int, int]] = []
+    for index, matrix in enumerate(parameters):
+        samples = matrix.shape[0] if matrix.ndim == 3 else 1
+        owners.extend((index, sample) for sample in range(samples))
 
     buckets: dict[tuple[int, int], list[int]] = {}
-    for index, matrix in enumerate(canonical):
-        buckets.setdefault(tuple(matrix.shape), []).append(index)
+    for slot, matrix in enumerate(canonical):
+        buckets.setdefault(tuple(matrix.shape), []).append(slot)
 
-    for indices in buckets.values():
-        group = _orthogonalize_wide([canonical[i] for i in indices])
-        for index, matrix in zip(indices, group):
-            orth = matrix.transpose(0, 1) if transposed[index] else matrix
+    for slots in buckets.values():
+        group = _orthogonalize_wide([canonical[slot] for slot in slots])
+        for slot, matrix in zip(slots, group):
+            index, sample = owners[slot]
+            orth = matrix.transpose(0, 1) if transposed[slot] else matrix
             scaled = orth * (float(lr_scales[index]) * damps[index])
-            parameters[index].mul_(float(decays[index])).sub_(scaled)
+            parameter = parameters[index]
+            target = parameter[sample] if parameter.ndim == 3 else parameter
+            target.mul_(float(decays[index])).sub_(scaled)
 
 
 @torch.no_grad()
@@ -193,13 +250,18 @@ def apply_step(
     weight_decay: float = 0.0,
     magma_scores: Sequence[torch.Tensor] | None = None,
     damping: Sequence[float] | None = None,
+    nesterov: bool | Sequence[bool] = True,
 ) -> None:
-    """Apply the full-size HybridMuon NS5 update to any 2-D matrix group.
+    """Apply the full-size HybridMuon NS5 update to any matrix group.
 
-    ``updates``/``parameters`` may hold any 2-D FP32 matrix shapes and any
-    number of pairs; each matrix is orthogonalized with five batched FP32
-    Gram/Newton-Schulz steps and then written back in place as
-    ``parameter <- parameter * decay - lr_scale * damp * orth``.
+    ``updates``/``parameters`` may hold any 2-D FP32 matrix shapes or batched
+    ``[B, M, N]`` groups with ``B >= 1``, and any number of pairs; each matrix
+    is orthogonalized with five batched FP32 Gram/Newton-Schulz steps and then
+    written back in place as ``parameter <- parameter * decay
+    - lr_scale * damp * orth``.  ``weight_decay`` may take any finite value,
+    including the defaults of the ``Mini`` / ``DPA4`` presets.  ``nesterov``
+    selects the momentum recurrence for every pair, or per pair when a sequence
+    is given.
     """
     if len(updates) != len(parameters):
         raise ValueError("updates and parameters must have equal length")
@@ -208,6 +270,8 @@ def apply_step(
         raise ValueError("at least one matrix is required")
     if not math.isfinite(learning_rate) or not math.isfinite(lr_adjust_coeff):
         raise ValueError("learning_rate and lr_adjust_coeff must be finite")
+    if not math.isfinite(float(weight_decay)):
+        raise ValueError("weight_decay must be finite")
     if momentum is not None and (momentum_buffers is None or len(momentum_buffers) != count):
         raise ValueError("momentum_buffers must match the matrix count")
     if momentum is None and momentum_buffers is not None:
@@ -216,11 +280,14 @@ def apply_step(
         raise ValueError("magma_scores must match the matrix count")
     if damping is not None and len(damping) != count:
         raise ValueError("damping must match the matrix count")
+    nesterovs = [bool(nesterov)] * count if isinstance(nesterov, (bool, int)) else list(nesterov)
+    if len(nesterovs) != count:
+        raise ValueError("nesterov must match the matrix count")
 
     lr_scales = []
     dampings = []
     for index, parameter in enumerate(parameters):
-        rows, cols = parameter.shape
+        rows, cols = tensor_shape(parameter)
         lr_scales.append(learning_rate * lr_adjust_coeff * math.sqrt(float(max(rows, cols))))
         dampings.append(1.0 if damping is None else float(damping[index]))
     decay = 1.0 - learning_rate * float(weight_decay)
@@ -235,6 +302,7 @@ def apply_step(
         0.0 if momentum is None else float(momentum),
         momentum is not None,
         magma_scores is not None,
+        nesterovs,
     )
 
 
@@ -294,6 +362,8 @@ def _native_eligible(
         return False
     for index, (update, parameter) in enumerate(zip(updates, parameters)):
         if update.device != device or update.dtype != torch.float32:
+            return False
+        if update.ndim != 2 or parameter.ndim != 2:
             return False
         if not update.is_contiguous() or update.data_ptr() % 16:
             return False
