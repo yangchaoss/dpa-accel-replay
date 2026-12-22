@@ -14,12 +14,10 @@ operator schema:
   metadata.
 * ``deepmd::segment_reduce_csr`` -- deterministic lock-free CSR reduction.
 
-Each operator has a CPU reference/Meta kernel and, when ``torch_musa`` is
-importable, a MUSA kernel registered at the ``torch_musa`` dispatch key.  The
-MUSA kernels reuse the same device-side PyTorch math as the CPU reference for
-the HybridMuon operators and the existing ``musa_ops`` Triton kernels for the
-V22/CSR operators, so a single schema drives both devices with a distinct
-per-device implementation.
+Each operator has a CPU reference/Meta kernel and a MUSA implementation.
+Route 3 defines its own schemas and exports the implementation table via
+``register_deepmd_ops``; ``deepmd-musa-ext`` performs the only ``PrivateUse1``
+binding, so ``deepmd-kit``'s schemas are never redefined here.
 
 ``musa_dispatch_target()`` reports the exact torch_musa device type and the
 dispatch key that ``torch.library.impl`` resolved it to (``PrivateUse1`` under
@@ -59,12 +57,6 @@ def _musa_target() -> Optional[tuple[str, str]]:
 def musa_dispatch_target() -> Optional[tuple[str, str]]:
     """Report ``(torch_musa device type, resolved dispatch key)`` or ``None``."""
     return _musa_target()
-
-
-def _target_key() -> Optional[str]:
-    """Return the dispatch key (``PrivateUse1``) for torch_musa, or ``None``."""
-    target = _musa_target()
-    return None if target is None else target[1]
 
 
 # --- HybridMuon ---------------------------------------------------------------
@@ -187,18 +179,24 @@ _SCHEMAS = {
 }
 
 
-def register() -> "torch.library.Library":
-    """Idempotently register every ``deepmd::`` operator on this process."""
+_DEF_IMPLS = {
+    "hybridmuon_ns5_step": _ns5_impl,
+    "hybridmuon_adam_step": _adam_impl,
+    "v22_build_graph": _build_v22_graph_impl,
+    "segment_reduce_csr": _reduce_impl,
+}
+
+
+def _ensure_schemas() -> "torch.library.Library":
+    """Idempotently define Route-3's own ``deepmd::`` schemas and CPU kernels."""
     global _lib, _registered
     if _registered:
         return _lib
     _lib = torch.library.Library(_NAMESPACE, "DEF")
     for schema in _SCHEMAS.values():
         _lib.define(schema)
-    _lib.impl("hybridmuon_ns5_step", _ns5_impl, "CPU")
-    _lib.impl("hybridmuon_adam_step", _adam_impl, "CPU")
-    _lib.impl("v22_build_graph", _build_v22_graph_impl, "CPU")
-    _lib.impl("segment_reduce_csr", _reduce_impl, "CPU")
+    for name, impl in _DEF_IMPLS.items():
+        _lib.impl(name, impl, "CPU")
     torch.library.register_fake("deepmd::hybridmuon_ns5_step", _ns5_fake)
     torch.library.register_fake("deepmd::hybridmuon_adam_step", _adam_fake)
     torch.library.register_fake("deepmd::v22_build_graph", _build_v22_graph_fake)
@@ -208,18 +206,20 @@ def register() -> "torch.library.Library":
         _backward_reduce,
         setup_context=_setup_reduce,
     )
-
-    key = _target_key()
-    if key is not None:
-        _lib.impl("hybridmuon_ns5_step", _ns5_impl, key)
-        _lib.impl("hybridmuon_adam_step", _adam_impl, key)
-        _lib.impl("v22_build_graph", _build_v22_graph_impl, key)
-        _lib.impl("segment_reduce_csr", _reduce_impl, key)
     _registered = True
     return _lib
 
 
-register()
+def register_deepmd_ops(library=None) -> dict[str, callable]:
+    """Idempotently define own schemas and return ``{op_name: impl}``.
+
+    The single ``PrivateUse1`` binding is owned by ``deepmd-musa-ext``.
+    """
+    _ensure_schemas()
+    return dict(_DEF_IMPLS)
+
+
+register_deepmd_ops()
 
 
 # --- public wrappers ----------------------------------------------------------
