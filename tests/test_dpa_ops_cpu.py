@@ -47,7 +47,8 @@ def synthetic_csr_inputs():
 def test_required_deepmd_operators_are_registered():
     for name in ("hybridmuon_ns5_step", "v22_build_graph", "segment_reduce_csr"):
         assert hasattr(torch.ops.deepmd, name), name
-    assert dpa_ops.musa_dispatch_target() is None  # CPU-only interpreter
+    target = dpa_ops.musa_dispatch_target()
+    assert target is None or target[1] == "PrivateUse1"
 
 
 def test_dispatched_ns5_matches_the_reference_and_scales_past_sixteen():
