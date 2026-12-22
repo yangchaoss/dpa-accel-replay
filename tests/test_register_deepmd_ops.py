@@ -10,11 +10,14 @@ import deepmd_musa_replay
 import musa_ops
 from deepmd_musa_replay import dpa_ops, general
 
-EXPECTED = {
+EXPECTED_OWN = {
     "hybridmuon_ns5_step",
     "hybridmuon_adam_step",
     "v22_build_graph",
     "segment_reduce_csr",
+}
+EXPECTED = EXPECTED_OWN | {
+    "graph_fitting", "graph_fitting_backward", "graph_fitting_energy_gradient",
 }
 
 
@@ -26,7 +29,7 @@ def test_import_exports_the_single_idempotent_hook():
     assert callable(getattr(deepmd_musa_replay, "register_deepmd_ops", None))
     assert callable(getattr(musa_ops, "register_deepmd_ops", None))
     assert musa_ops.register_deepmd_ops is deepmd_musa_replay.register_deepmd_ops
-    for name in EXPECTED:
+    for name in EXPECTED_OWN:
         assert hasattr(torch.ops.deepmd, name), name
 
 
@@ -51,7 +54,7 @@ def test_dpa_ops_never_binds_privateuse1_or_an_impl_library():
             assert "IMPL" not in literals and "PrivateUse1" not in literals
         if node.func.attr == "impl":
             assert "PrivateUse1" not in literals
-    assert set(dpa_ops._SCHEMAS) == EXPECTED  # only Route-3-owned schemas
+    assert set(dpa_ops._SCHEMAS) == EXPECTED_OWN  # existing DeepMD schemas stay host-owned
 
 
 def test_general_module_is_thin_and_has_no_training_machinery():
