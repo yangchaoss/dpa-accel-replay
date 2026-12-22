@@ -203,7 +203,7 @@ def _ensure_schemas() -> "torch.library.Library":
     global _lib, _registered
     if _registered:
         return _lib
-    _lib = torch.library.Library(_NAMESPACE, "DEF")
+    _lib = torch.library.Library(_NAMESPACE, "FRAGMENT")
     for schema in _SCHEMAS.values():
         _lib.define(schema)
     for name, impl in _OWN_IMPLS.items():

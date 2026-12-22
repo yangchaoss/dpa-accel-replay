@@ -10,6 +10,7 @@ from deepmd_musa_replay.graph_fitting import (
     graph_fitting_backward,
     graph_fitting_energy_gradient,
 )
+from deepmd_musa_replay import graph_fitting_triton
 
 
 def _assert_max_relative(actual, expected):
@@ -54,6 +55,46 @@ def test_forward_backward_and_tiled_energy_gradient(act):
     )
     _assert_max_relative(tiled, ref_e)
     _assert_max_relative(inplace, ref_dx)
+
+
+def test_noncontiguous_fp64_inputs_are_normalized_and_saved_is_fp32():
+    torch.manual_seed(29)
+    x = torch.randn(5, 8, dtype=torch.float64)[:, ::2]
+    ws = [torch.randn(4, 6, dtype=torch.float64).t().contiguous().t()]
+    bs = [torch.randn(6, dtype=torch.float64)]
+    head = torch.randn(6, dtype=torch.float64)
+    atom_bias = torch.randn(2, dtype=torch.float64)
+    atype = torch.randint(2, (10,))[::2]
+    seed = torch.randn(10, dtype=torch.float64)[::2]
+
+    energy, saved = graph_fitting(x, atype, ws, bs, [0], head,
+                                  torch.empty(0, dtype=torch.float64), atom_bias, 0)
+    dx = graph_fitting_backward(seed, saved, ws, bs, [0], head, 0)
+    assert saved.dtype == torch.float32
+    assert dx.dtype == torch.float32
+    assert energy.dtype == torch.float64
+    assert energy.shape == (5, 1)
+
+    inplace = x.clone()
+    result = graph_fitting_energy_gradient(
+        inplace, atype, ws, bs, [0], head, torch.empty(0, dtype=torch.float64),
+        atom_bias, 0, seed, 2,
+    )
+    assert result.shape == (5, 1)
+    assert inplace.dtype == torch.float64
+    assert torch.isfinite(inplace).all()
+
+
+def test_triton_atom_count_is_runtime_argument():
+    # Inspect annotations in source because Triton is optional on CPU hosts.
+    from pathlib import Path
+    code = Path(graph_fitting_triton.__file__).read_text()
+    signatures = [
+        line for line in code.splitlines()
+        if "def _forward(" in line or "def _backward(" in line
+    ]
+    assert len(signatures) == 2
+    assert all("N: int" in line and "N: tl.constexpr" not in line for line in signatures)
 
 
 @pytest.mark.parametrize("act", [0, 1])

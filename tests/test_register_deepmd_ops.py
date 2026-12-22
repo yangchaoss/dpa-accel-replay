@@ -55,6 +55,10 @@ def test_dpa_ops_never_binds_privateuse1_or_an_impl_library():
         if node.func.attr == "impl":
             assert "PrivateUse1" not in literals
     assert set(dpa_ops._SCHEMAS) == EXPECTED_OWN  # existing DeepMD schemas stay host-owned
+    assert 'Library(_NAMESPACE, "FRAGMENT")' in _source(dpa_ops)
+    # A fragment can add Route-3 schemas alongside an existing namespace DEF.
+    fragment = torch.library.Library("deepmd", "FRAGMENT")
+    assert fragment is not None
 
 
 def test_general_module_is_thin_and_has_no_training_machinery():
