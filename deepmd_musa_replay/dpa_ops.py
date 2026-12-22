@@ -13,6 +13,7 @@ operator schema:
 * ``deepmd::v22_build_graph`` -- dense V22 neighbour graph and stable CSR
   metadata.
 * ``deepmd::segment_reduce_csr`` -- deterministic lock-free CSR reduction.
+* ``deepmd::graph_fitting*`` -- generic MLP inference and input-gradient kernels.
 
 Each operator has a CPU reference/Meta kernel and a MUSA implementation.
 Route 3 defines its own schemas and exports the implementation table via
@@ -31,6 +32,11 @@ from typing import Optional, Sequence
 import torch
 
 from . import hybridmuon_general as _hg
+from .graph_fitting import (
+    graph_fitting,
+    graph_fitting_backward,
+    graph_fitting_energy_gradient,
+)
 
 _NAMESPACE = "deepmd"
 _lib: Optional["torch.library.Library"] = None
@@ -179,11 +185,16 @@ _SCHEMAS = {
 }
 
 
-_DEF_IMPLS = {
+_OWN_IMPLS = {
     "hybridmuon_ns5_step": _ns5_impl,
     "hybridmuon_adam_step": _adam_impl,
     "v22_build_graph": _build_v22_graph_impl,
     "segment_reduce_csr": _reduce_impl,
+}
+_DEF_IMPLS = _OWN_IMPLS | {
+    "graph_fitting": graph_fitting,
+    "graph_fitting_backward": graph_fitting_backward,
+    "graph_fitting_energy_gradient": graph_fitting_energy_gradient,
 }
 
 
@@ -195,7 +206,7 @@ def _ensure_schemas() -> "torch.library.Library":
     _lib = torch.library.Library(_NAMESPACE, "DEF")
     for schema in _SCHEMAS.values():
         _lib.define(schema)
-    for name, impl in _DEF_IMPLS.items():
+    for name, impl in _OWN_IMPLS.items():
         _lib.impl(name, impl, "CPU")
     torch.library.register_fake("deepmd::hybridmuon_ns5_step", _ns5_fake)
     torch.library.register_fake("deepmd::hybridmuon_adam_step", _adam_fake)
