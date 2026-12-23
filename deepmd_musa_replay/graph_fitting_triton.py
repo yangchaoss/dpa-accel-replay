@@ -12,7 +12,7 @@ _forward = _backward = None
 if triton is not None:
 
     @triton.jit
-    def _forward(x, w, bias, out, state, N: tl.constexpr, DI: tl.constexpr,
+    def _forward(x, w, bias, out, state, N: int, DI: tl.constexpr,
                  DO: tl.constexpr, HAS_BIAS: tl.constexpr,
                  RESIDUAL: tl.constexpr, ACT: tl.constexpr,
                  BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr):
@@ -43,7 +43,7 @@ if triton is not None:
         tl.store(state + m[:, None] * DO + n[None, :], s, mask)
 
     @triton.jit
-    def _backward(delta, state, w, out, N: tl.constexpr, DI: tl.constexpr,
+    def _backward(delta, state, w, out, N: int, DI: tl.constexpr,
                   DO: tl.constexpr, RESIDUAL: tl.constexpr,
                   ACT: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr,
                   BK: tl.constexpr):
