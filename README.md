@@ -192,10 +192,10 @@ Measured S5000 acceptance (`results/hybridmuon_ns5_s5000.json`,
 `results/hybridmuon_ns5_cpu_reference.json`):
 
 * **1.364677 ms/update** and **4.981923 ms/four updates** on the full-group
-  `MUSAGraph` (Wave 9 joint recompile).
+  `MUSAGraph` (joint recompile).
 * Max relative infinity error **4.288844e-6 vs CPU FP32** and **2.448106e-6 vs
   CPU FP64**, against a **<1e-5** gate.
-* The legacy Wave-8 anchor measured **1.393 ms/update** (and 4.972 ms/four
+* The earlier anchor build measured **1.393 ms/update** (and 4.972 ms/four
   updates).
 
 Timings are image- and graph-specific. `tests/hybridmuon_ns5_bench.py` records
@@ -416,9 +416,9 @@ The CPU reference oracle is `tests/cpu_reference_accuracy.py`; the lifecycle and
 periodic comparisons need the runtime and replay wheels (and, for the periodic
 arm, the image geometry helpers and FP64 operator) on `PYTHONPATH`.
 
-For the native MTRTC FP32 NS5 kernel's direct R2 import API, tensor contract,
-private build procedure and H S5000 acceptance values, see
-[`R2_INTEGRATION.md`](R2_INTEGRATION.md). The PR-3.2 compile2 cache notes are in
+For the native MTRTC FP32 NS5 kernel's direct Route-2 import API, tensor contract,
+private build procedure and MTT S5000 acceptance values, see
+[`R2_INTEGRATION.md`](R2_INTEGRATION.md). The `compile2` cache notes are in
 [`README-PR3-2.md`](README-PR3-2.md).
 
 ## 9. Three routes = three repositories
@@ -426,7 +426,7 @@ private build procedure and H S5000 acceptance values, see
 | Route | Repository | Responsibility |
 |---|---|---|
 | 1 | `yangchaoss/deepmd-kit` | Device-generic DPA `pt_expt` source: CLI, accelerator SPI v1, general correctness and cross-platform baseline |
-| 2 | `yangchaoss/deepmd-musa-ext` | MUSA adaptation layer: `FastNanoEngine`, device/workspace provider, AOTI freeze, and the `scripts/install_middleware.sh` entry point |
+| 2 | `yangchaoss/deepmd-musa-ext` | MUSA adaptation layer: `FastNanoEngine`, `musa_general`, SE-ZM native operators, device/workspace provider, AOTI freeze, and the `scripts/install_middleware.sh` entry point |
 | 3 | `yangchaoss/dpa-accel-replay` (this repository) | MUSA low-level runtime and operators: `compile2`, `eval_graph_replay`, `HybridMuon` NS5, `V22` neighbours + lock-free `CSR` (`musa_ops`) |
 
 `yangchaoss/dpa-accel-csr` was folded into this repository and archived; it is
